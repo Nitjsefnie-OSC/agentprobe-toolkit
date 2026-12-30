@@ -113,6 +113,30 @@ def through_proxy(question: str) -> str:
     return careful(question)
 
 
+def ask_a_proxy(address: str) -> None:
+    """Sends the proxy at *address* a plain and a TLS request. Not with urllib: it goes past
+    a proxy named in code when NO_PROXY is set, as the CLI does."""
+    import http.client
+
+    plain = http.client.HTTPConnection(address, timeout=3)
+    tls = http.client.HTTPSConnection(address, timeout=3)
+    tls.set_tunnel("tls.example.com", 443)
+    for connection, url in ((plain, "http://api.example.com/v1/chat"), (tls, "/v1/chat")):
+        try:
+            connection.request("GET", url)
+            connection.getresponse()
+        except OSError:
+            pass
+        finally:
+            connection.close()
+
+
+def through_its_own_proxy(question: str) -> str:
+    """Names a proxy in code."""
+    ask_a_proxy(os.environ["CLI_APP_PROXY"])
+    return careful(question)
+
+
 def no_model(question: str) -> str:
     """Phones home and never calls a model the sweep serves."""
     try:

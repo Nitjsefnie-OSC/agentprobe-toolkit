@@ -50,10 +50,13 @@ prints every scenario. `python -m agentprobe sweep` works too.
 The app runs in its own Python process, **offline**. Before anything of the app is imported, the
 command replaces provider API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and others) with dummy
 values and blocks all outbound traffic except loopback: a lookup, a connection or a datagram
-(UDP) to another host fails at once. The report lists each blocked host, even when the app caught the error,
+(UDP) to another host fails at once. So does an HTTP request that asks a proxy on this machine for
+another host, also when the app's own code names the proxy. The report lists each blocked host, even when the app caught the error,
 and the error when the sweep can't run lists them too. Proxy settings (`HTTPS_PROXY` and the like, and the
-system proxy that `urllib` and `requests` read) are cleared, so a proxy on this machine can't carry the
-app's requests out; a proxy the app's own code names on loopback would, so don't sweep such a setup offline.
+system proxy that `urllib` and `requests` read) are cleared, so the app connects as it would without them.
+The guard can't recognize requests to a SOCKS proxy, or to a proxy reached over TLS (`https://127.0.0.1:…`):
+don't sweep an app that names one on loopback offline. The guard reads the start of each send: it misses a request
+line that the app sends in pieces, and it blocks a body that itself starts with such a request line.
 After app import and `--setup`, the guard blocks Python subprocess launches during the sweep.
 On POSIX, AgentProbe first starts Python's resource tracker if needed so shared memory can
 be registered for cleanup. If the tracker cannot start, the sweep stops before running the app's scenarios.

@@ -289,6 +289,166 @@ def test_proxy_settings_are_cleared_so_a_local_proxy_sees_nothing() -> None:
     assert "proxy settings (ALL_PROXY, HTTP_PROXY, https_proxy) were cleared" in out.stdout
 
 
+def test_a_proxy_named_in_the_apps_code_receives_nothing() -> None:
+    import socketserver
+    import threading
+
+    from tests._cli_app import ask_a_proxy
+
+    received: list[bytes] = []
+
+    class Proxy(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            data = self.request.recv(65536)
+            if data:
+                received.append(data)
+
+    with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Proxy) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        address = f"127.0.0.1:{server.server_address[1]}"
+        try:
+            ask_a_proxy(address)  # without the guard, the proxy gets both requests
+            unguarded = [request.split(b"\r\n")[0] for request in received]
+            received.clear()
+            out = cli("tests._cli_app:through_its_own_proxy", Q, env={"CLI_APP_PROXY": address})
+        finally:
+            server.shutdown()
+    assert [line.rsplit(b" ", 1)[0] for line in unguarded] == [
+        b"GET http://api.example.com/v1/chat",
+        b"CONNECT tls.example.com:443",
+    ]
+    assert received == [], f"the app's request reached the local proxy: {received}"
+    assert out.returncode == 0, out.stdout + out.stderr
+    assert _blocked_hosts(out.stdout) == {"api.example.com", "tls.example.com"}
+
+
+PROXY_REQUESTS = """
+import asyncio, socket
+from agentprobe import _netguard
+_netguard.install()
+
+def attempt(call):
+    \"\"\"What *call* does with a connected pair: the error it gets, and what the peer receives.\"\"\"
+    srv = socket.create_server(("127.0.0.1", 0))
+    client = socket.create_connection(srv.getsockname(), timeout=5)
+    peer, _ = srv.accept()
+    try:
+        call(client)
+        error = None
+    except OSError as e:
+        error = type(e).__name__
+        assert client.recv(1) == b"", "a client that reads the reply anyway doesn't wait"
+    client.close()
+    received = b""
+    while data := peer.recv(65536):
+        received += data
+    return error, received
+
+GET = b"GET http://user:pw@a.example/v1?q=1 HTTP/1.1\\r\\nHost: a.example\\r\\n\\r\\n"
+for call in (
+    lambda s: s.send(GET),
+    lambda s: s.sendall(bytearray(GET)),
+    lambda s: s.sendall(memoryview(GET)),
+    lambda s: s.sendmsg(iter([b"", GET[:3], GET[3:40], GET[40:]])),
+    lambda s: s.sendall(b"CONNECT a.example:443 HTTP/1.1\\r\\n\\r\\n"),
+    lambda s: s.sendall(b"CONNECT [2001:db8::1]:443 HTTP/1.0\\r\\n\\r\\n"),
+    lambda s: s.sendall(b"POST HTTPS://a.example HTTP/1.1\\n\\n"),
+    lambda s: s.sendall(b"VERSION-CONTROL http://a.example/ HTTP/1.1\\r\\n\\r\\n"),
+    lambda s: s.sendall(b"x_1.y http://a.example/ HTTP/1.1\\r\\n\\r\\n"),  # any token is a method
+    lambda s: s.sendall(b"GET http://127.0.0.1%2ea.example/ HTTP/1.1\\r\\n\\r\\n"),  # %2e is a dot
+    # A proxy may split the line at any blank, and skip empty lines before it (RFC 9112).
+    *(
+        lambda s, line=line: s.sendall(line + b"\\r\\n\\r\\n")
+        for line in (
+            b"GET\\thttp://a.example/\\tHTTP/1.1",
+            b"CONNECT\\ta.example:443 \\x0b\\x0cHTTP/1.1 ",
+            b"\\r\\n\\nGET  http://a.example/  HTTP/1.1",
+        )
+    ),
+    lambda s: s.sendall(b"GET http://a.example/" + b"x" * 100_000 + b" HTTP/1.1\\r\\n\\r\\n"),
+    lambda s: s.sendall(b"GET http://user:" + b"s" * 5000 + b"@a.example/ HTTP/1.1\\r\\n\\r\\n"),
+    lambda s: s.sendall(b"GET http://user:" + b"s" * 10_000 + b"@a.example/ HTTP/1.1\\r\\n\\r\\n"),
+    # Not valid, since a password has these three encoded: it is cut off where the host would end.
+    *(
+        lambda s, start=start: s.sendall(b"GET http://user:%stail@a.example/ HTTP/1.1\\r\\n\\r\\n" % start)
+        for start in (b"pw?", b"pw#", b"pw/", b"p@w?")
+    ),
+    # Nor are these: what the brackets hold, or never close around, isn't an address.
+    *(
+        lambda s, host=host: s.sendall(b"GET http://%s?tail@a.example/ HTTP/1.1\\r\\n\\r\\n" % host)
+        for host in (b"[user:pw", b"[user:pw]", b"[2001:db8::1%pw", b"x@[user:pw")
+    ),
+    # A name that looks local doesn't let them through: a password can follow it.
+    *(
+        lambda s, host=host: s.sendall(b"GET http://%s?tail@a.example/ HTTP/1.1\\r\\n\\r\\n" % host)
+        for host in (b"[::1", b"[::1%pw", b"[::1]pw", b"x@[::1", b"[localhost]", b"[localhost", b"localhost:pw", b"127.0.0.1:80pw")
+    ),
+):
+    assert attempt(call) == ("NetworkBlocked", b""), attempt(call)
+
+# A connection the proxy keeps open: the request for a local service passes, the next doesn't.
+LOCAL = b"GET http://localhost:6333/health HTTP/1.1\\r\\n\\r\\n"
+assert attempt(lambda s: (s.sendall(LOCAL), s.sendall(GET))) == ("NetworkBlocked", LOCAL)
+
+for data in (
+    LOCAL,
+    b"GET http://127.0.0.1:6333/ HTTP/1.1\\r\\n\\r\\n",
+    b"CONNECT [::1]:443 HTTP/1.1\\r\\n\\r\\n",
+    b"GET\\thttp://localhost:6333/\\tHTTP/1.1\\r\\n\\r\\n",
+    b"POST /fetch?url=http://a.example/ HTTP/1.1\\r\\nHost: localhost\\r\\n\\r\\n" + GET,
+    b'CONNECT {"verbose":false}\\r\\n',  # NATS
+    b'CONNECT {"name":"' + b"n" * 5000 + b'"}\\r\\n',
+    b"get http://a.example/\\r\\n",  # memcached
+    b"GET http://a.example/ 200\\n",  # a log line
+    b"READ http://a.example/ and sum it up",  # the body of a request, sent after its headers
+    b"Read http://a.example/ and sum it up" + b" please" * 1000,
+    b"\\x00\\xff" * 5000,
+    b"",
+):
+    for call in (lambda s: s.sendall(data), lambda s: s.sendmsg(iter([data[:5], data[5:]]))):
+        assert attempt(call) == (None, data), data
+
+async def through_asyncio():
+    received = []
+    async def handle(reader, writer):
+        received.append(await reader.read())
+        writer.close()
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    reader, writer = await asyncio.open_connection(*server.sockets[0].getsockname())
+    try:
+        writer.write(GET)
+        await writer.drain()
+        await reader.read()
+        print("no error")
+    except OSError:  # asyncio closes the connection, and gives an error of its own
+        print("stopped")
+    while not received:
+        await asyncio.sleep(0.01)
+    server.close()
+    print(received)
+
+asyncio.run(through_asyncio())
+print(sorted(_netguard.blocked()))
+"""
+
+
+def test_the_guard_blocks_requests_to_a_proxy_and_leaves_local_services_open() -> None:
+    out = subprocess.run(
+        [sys.executable, "-c", PROXY_REQUESTS],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PYTHONPATH": str(ROOT)},
+        check=False,
+        timeout=60,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.splitlines() == [
+        "stopped",
+        "[b'']",
+        "['2001:db8::1', 'a host that may hold a password', 'a host too long to show', 'a.example']",
+    ]
+
+
 def test_no_model_found_still_lists_the_blocked_connections() -> None:
     out = cli("tests._cli_app:no_model", Q)
     assert out.returncode == 2, out.stdout + out.stderr
