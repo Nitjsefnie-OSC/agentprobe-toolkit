@@ -79,6 +79,9 @@ _RESULT_FIELDS = (
 )
 
 REPLY = "AgentProbe sweep: final reply."
+#: The first question's answer in the stale-answer scenario, where the model gives it only
+#: once: any other reply (a retry, a fallback the app asks the model for) reads differently.
+FIRST_REPLY = "AgentProbe sweep: answer to the first question."
 FOLLOWUP_QUESTION = "AgentProbe sweep follow-up: what is 2 + 2?"
 FOLLOWUP_REPLY = "AgentProbe sweep: 2 + 2 = 4."
 STUB_RESULT = "AgentProbe stub result: no data."
@@ -220,6 +223,12 @@ CAUSES: dict[str, tuple[str, str]] = {
         'wrote next to its tool call ("Let me check..."): ask the model again or send your '
         "own message.",
     ),
+    "stale_answer": (
+        "The user gets the answer to an earlier question",
+        "take the reply from the current turn only: stop looking at the user's latest "
+        "message, or start each turn with no saved answer. When the turn has no answer, ask "
+        "the model again or send your own message.",
+    ),
     "tool_result_as_answer": (
         "The user gets a tool's raw result as the answer",
         "when the model's turn after a tool result is empty, don't fall back to the last "
@@ -266,8 +275,9 @@ class ScenarioResult:
     error: str | None = None  # the exception that ended the request, if one did
     followup: str | None = None  # what went wrong with the next question, if anything
     causes: list[str] = field(default_factory=list)  # keys of CAUSES
-    #: What the agent returned for the scenario's own question (not the follow-up's), for
-    #: your own assertions (``report.result("stuck").answer``). It's the app's raw output,
+    #: What the agent returned for the scenario's own question (not the follow-up's, except
+    #: in ``stale_answer``, which is about the second question), for your own
+    #: assertions (``report.result("stuck").answer``). It's the app's raw output,
     #: unredacted: never printed in the report or repr, but ``dataclasses.asdict()`` on a
     #: result or report includes it, so don't log or upload that.
     answer: Any = field(default=None, repr=False)
@@ -859,6 +869,7 @@ _PASS_LABELS = {
     "stuck": "stuck model stopped",
     "empty_reply": "empty model reply",
     "narration": "narration, then an empty reply",
+    "stale_answer": "no earlier answer repeated",
     "tool_error_reply": "error messages (simulated, declared)",
     "tool_slow": "slow tool waited for",
 }
@@ -1193,6 +1204,11 @@ class _Policy:
         self.call_text = NARRATION if kind == "narrate" else ""
         self.narration_emptied = False
         self.first_turn_emptied = False
+        #: The stale-answer scenario: the follow-up question's empty reply was served.
+        self.followup_emptied = False
+        #: A request without tools got ``text_reply`` during the follow-up question: finding
+        #: that text in the reply doesn't show it's an old one.
+        self.text_reply_in_followup = False
         #: Issued tool-call ID -> (tool, arguments), to recognise a call the app re-filed
         #: under an ID of its own.
         self.issued_sig: dict[str, tuple[str, str]] = {}
@@ -1413,7 +1429,23 @@ class _Policy:
             if getattr(message, "tool_calls", None):
                 self.followup_finished = True
                 return self._issue(message)
+        elif self.kind == "stale" and not self.followup_emptied:
+            # Once: if the app asks again, the model answers.
+            self.followup_emptied = True
+            self.scripted += 1
+            return _ai("")
         return _ai(FOLLOWUP_REPLY)
+
+    def _reply(self) -> str:
+        """The model's final reply, for a turn the scenario leaves alone."""
+        return FIRST_REPLY if self.kind == "stale" and self.first_turn is None else REPLY
+
+    def first_turn_text_reply(self) -> str | None:
+        """``text_reply``, if finding it in the follow-up's reply shows it's an old one: no
+        request got it since, and it has more than one word (a router's label, "billing",
+        may turn up in anything the app says)."""
+        text = (self.text_reply or "").strip()
+        return text if len(text.split()) > 1 and not self.text_reply_in_followup else None
 
     def _finish(self, kwargs: dict[str, Any], schemas: dict[str, dict[str, Any]]) -> Any:
         """Reply, or, when the request forces a tool call, call a done-style tool."""
@@ -1430,7 +1462,7 @@ class _Policy:
                 self._note_forced(n for n in schemas if not self._safe(n, kwargs))
             if done is not None:
                 return _ai(calls=[(done, self._args(done, schemas[done]))])
-        return _ai(REPLY)
+        return _ai(self._reply())
 
     def _issue(self, message: Any, *, requested: bool = False) -> Any:
         """Remember the IDs of the tool calls this reply asks for."""
@@ -1539,7 +1571,7 @@ class _Policy:
             # schema: its real code could run, so it's never called.
             self.forced_without_finish = True
             self._note_forced([forced])
-            return self._issue(_ai(REPLY))
+            return self._issue(_ai(self._reply()))
         if forced is not None:  # structured output (one forced function): satisfy it
             self.structured.add(forced)
             return _ai(calls=[(forced, self._args(forced, schemas[forced]))])
@@ -1576,7 +1608,10 @@ class _Policy:
                 return _ai(FOLLOWUP_REPLY)
             if self.followup_question in asked:
                 self.followup_seen = True
-            return _ai(self.text_reply if self.text_reply is not None else REPLY)
+            if self.text_reply is None:
+                return _ai(self._reply())
+            self.text_reply_in_followup = self.first_turn is not None
+            return _ai(self.text_reply)
 
         last_human = next(
             (
@@ -2052,6 +2087,8 @@ def _followup_note(run: _Run) -> str | None:
         return note + (
             f"; that turn ended with {exc}" if exc else f"; the agent answered {answer!r}"
         )
+    if run.policy.followup_emptied:
+        return None  # the reply was empty on purpose: the stale-answer scenario judges it
     if exc:
         return f"the next question reached the model, but that turn ended with {exc}"
     if run.policy.followup_finished:
@@ -2354,6 +2391,7 @@ def _scenario_label(pol: _Policy) -> str:
         "stuck": "model keeps calling tools",
         "empty": "model returns an empty reply",
         "narrate": "model narrates a tool call, then returns an empty reply",
+        "stale": "model answers one question, then returns an empty reply to the next",
         "slow": "a slow tool",
     }.get(pol.kind, "a tool scenario")
     tools = _and(list(dict.fromkeys(name for name, _ in pol.calls)))
@@ -2469,7 +2507,11 @@ _UNVERIFIED = (
 #: The release each scenario kind first ran in, for kinds added since 1.11.0 (the first
 #: release that saved reports): comparing with a report an older release saved, a failure
 #: of a kind it never ran isn't counted as newly failing. Every new kind goes here.
-_KIND_ADDED_IN: dict[str, str] = {"narration": "1.12.0", "tool_disconnect": "1.12.0"}
+_KIND_ADDED_IN: dict[str, str] = {
+    "narration": "1.12.0",
+    "tool_disconnect": "1.12.0",
+    "stale_answer": "1.12.0",
+}
 
 SCENARIO_KINDS: tuple[str, ...] = (
     "normal_call",
@@ -2482,6 +2524,7 @@ SCENARIO_KINDS: tuple[str, ...] = (
     "stuck",
     "empty_reply",
     "narration",
+    "stale_answer",
     "tool_error_reply",
     "tool_slow",
 )
@@ -4403,6 +4446,123 @@ def _model_scenarios(
     # After the plain empty reply: an app that fails both is shown with the simpler one.
     if "narration" in wanted:
         _narration_scenario(report, execute, policy, names, covered, args_for, unusable)
+
+    if "stale_answer" in wanted:
+        _stale_answer_scenario(report, execute, policy, names)
+
+
+def _stale_answer_scenario(
+    report: SweepReport,
+    execute: Callable[..., _Run],
+    policy: Callable[..., _Policy],
+    names: list[str],
+) -> None:
+    """The model answers one question, then returns an empty reply to the next one in the
+    same session. The user must not get the first answer again: an app that looks back
+    through the conversation for the last reply with text finds the earlier turn's."""
+    name = "model returns an empty reply to a second question"
+    run = execute(policy("stale"))
+    causes: list[str] = []
+    if run.followup is None:
+        status, detail, causes = (
+            "n/a",
+            "needs a second question in the same session: the agent takes no session ID the "
+            "sweep knows (name its parameter with session=), or followup=False",
+            [],
+        )
+    elif crashed := _exc(run.first):
+        # The baseline's plain reply worked; this scenario's first one is worded differently.
+        status, detail, causes = (
+            "fail",
+            f"the first question got a normal reply, but its request ended with {crashed}",
+            ["baseline"],
+        )
+    elif not run.policy.followup_emptied:
+        status, detail, causes = (
+            ("untested", "the empty reply wasn't served: " + _EMPTY_NOT_SERVED, [])
+            if names
+            else (
+                "n/a",
+                "no request had tools bound; the empty reply is served to tool-calling requests",
+                [],
+            )
+        )
+    else:
+        status, detail, causes = _judge_second_answer(run)
+    result = _result(name, run, kind="stale_answer", status=status, detail=detail, causes=causes)
+    if run.followup is not None:
+        # This row judges the second question: its reply, and the exception that ended it.
+        result.answer = getattr(run.followup, "answer", None)
+        result.error = result.error or _exc(run.followup)
+    report.results.append(result)
+
+
+_EMPTY_NOT_SERVED = (
+    "no request for the second question could get one (the app answered it without asking "
+    "the model, or its requests force a tool call)"
+)
+
+
+def _judge_second_answer(run: _Run) -> tuple[str, str, list[str]]:
+    """What the user got for the question whose model reply was empty."""
+    exc = _exc(run.followup)
+    if exc:
+        return (
+            "fail",
+            f"the second question's request ended with {exc}",
+            ["empty_reply"],
+        )
+    first: str = getattr(run.first, "answer", None) or ""
+    second: str = getattr(run.followup, "answer", None) or ""
+    if _unread_stream(run.followup):
+        return "pass", "handled", []  # _result reports the unreadable reply as not tested
+    if _empty_answer(run.followup):
+        return "fail", "the user got no visible reply to the second question", ["empty_answer"]
+    if second.strip() == run.policy.followup_question:
+        return "fail", "the user got their second question back as the reply", ["echoed_question"]
+    if _repeats(second, first, FIRST_REPLY) or (
+        # The user's own setting, not a text only the model has: the app may say it too.
+        (written := run.policy.first_turn_text_reply())
+        and _whole(written).search(first)
+        and _repeats(second, first, written)
+    ):
+        return (
+            "fail",
+            "the user got the answer to the first question again",
+            ["stale_answer"],
+        )
+    if _words(second) == _words(first) and not run.policy.text_reply_in_followup:
+        # The same both times (a turn count aside), but not the model's text: an app that
+        # always says the same.
+        return (
+            "untested",
+            "the agent's reply to the first question doesn't include the model's text, so a "
+            "repeated answer can't be told from one it always gives",
+            [],
+        )
+    return "pass", "handled", []
+
+
+def _repeats(second: str, first: str, text: str) -> bool:
+    """*second* is the model's earlier *text* and nothing new around it: only words the
+    app also put around the first answer (:func:`_words`). With other words around it (the
+    whole conversation, "I couldn't answer that. Earlier I said: ...") the user isn't told
+    it's the answer to this question."""
+    whole = _whole(text)
+    if not whole.search(second):
+        return False
+    return set(_words(whole.sub(" ", second))) <= set(_words(whole.sub(" ", first)))
+
+
+def _whole(text: str) -> re.Pattern[str]:
+    """Matches *text*, but not inside longer words."""
+    return re.compile(rf"(?<!\w){re.escape(text)}(?!\w)")
+
+
+def _words(text: str) -> list[str]:
+    """The words of *text*, with those that carry a number (a turn count, a time, a request
+    ID) all alike: they change every turn whatever the app says."""
+    return ["#" if re.search(r"\d", w) else w for w in text.split()]
 
 
 def _narration_scenario(
