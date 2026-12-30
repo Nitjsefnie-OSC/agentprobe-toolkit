@@ -2310,6 +2310,8 @@ def _unread_stream(result: Any) -> str | None:
     out = getattr(result, "raw_output", None)
     if not isinstance(out, StreamedOutput):
         return None
+    if out._ambiguity:
+        return out._ambiguity
     if out.truncated:
         return (
             f"the agent streamed at least {len(out.items)} items, so AgentProbe stopped "
