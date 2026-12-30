@@ -3,16 +3,19 @@
 Loopback stays open (local services the app talks to, AgentProbe's own scripted server);
 everything else fails closed: a name lookup for another host raises ``socket.gaierror``, and
 a connection or a datagram (``sendto``/``sendmsg``) to a non-loopback address raises
-:class:`NetworkBlocked`. Every blocked
+:class:`NetworkBlocked`, and so does an HTTP request that asks a proxy on loopback for
+another host. Every blocked
 attempt is recorded, so the report can list it even when the app caught the exception.
 """
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import mmap
 import os
+import re
 import socket
 import threading
 from collections import Counter
@@ -21,6 +24,23 @@ from typing import Any, BinaryIO, NoReturn
 from agentprobe._redaction import Redactor
 
 _LOCAL_NAMES = frozenset({"localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback"})
+
+#: A request only a proxy gets: ``CONNECT host:port`` or ``GET http://host/``. The group is
+#: the host it asks for. A method is any token (RFC 9110), such as ``VERSION-CONTROL``. The line
+#: has to end with the HTTP version, since other text sent to a local service can start alike
+#: (NATS has a CONNECT too). A URL, unlike a CONNECT, can also be too long to see its end. A
+#: proxy may take any blank for a space, and skip empty lines before the request (RFC 9112).
+_PROXY_REQUEST = re.compile(
+    rb"[\r\n]*(?:CONNECT[ \t\v\f]++(?=[^\r\n]*?[ \t\v\f]HTTP/1\.[01][ \t\v\f]*\r?\n)"
+    rb"|[!#$%&'*+.^_`|~0-9A-Za-z-]+[ \t\v\f]++[A-Za-z][A-Za-z0-9+.-]*://"
+    rb"(?=[^\r\n]*?[ \t\v\f]HTTP/1\.[01][ \t\v\f]*\r?\n|\S{4096}))"
+    rb"([^\s/?#]*)"
+)
+_REQUEST_HEAD = 8192
+#: The host and port of such a request: an address in brackets (its zone left out), or a name
+#: without a percent sign, since a proxy may decode it to another host than the one read here.
+_AUTHORITY = re.compile(r"(?:\[([^\]%]*)(?:%[^\]]*)?\]|([^:%\[\]]*))(?::[0-9]*)?")
+_MAYBE_PASSWORD = "a host that may hold a password"
 
 
 class NetworkBlocked(ConnectionRefusedError):
@@ -268,6 +288,41 @@ def _is_local_address(address: Any) -> bool:
     return False
 
 
+def _proxy_target(buffers: list[Any]) -> str | None:
+    """The host that *buffers* ask a proxy for, if they start such a request for another host."""
+    head = b""
+    try:
+        for buffer in buffers:
+            view = memoryview(buffer)
+            if view.nbytes:  # an empty view can't be cast
+                head += view.cast("B")[: _REQUEST_HEAD - len(head)]
+    except TypeError:
+        return None  # not bytes, or not contiguous: the socket itself refuses it
+    request = _PROXY_REQUEST.match(head)
+    if request is None:
+        return None
+    if request.end() == len(head):
+        return "a host too long to show"  # cut off, maybe inside a password
+    # A URL can carry a user name and password: never keep them. A password that isn't encoded
+    # can end the host early (``user:pw?tail@host``), so what doesn't read as a host and a
+    # port is neither shown nor taken for loopback.
+    user, _, target = request[1].decode("ascii", "replace").rpartition("@")
+    authority = _AUTHORITY.fullmatch(target)
+    if authority is None:
+        return _MAYBE_PASSWORD
+    bracketed, host = authority.groups()
+    if bracketed is not None:
+        try:
+            host = str(ipaddress.IPv6Address(bracketed))
+        except ValueError:
+            return _MAYBE_PASSWORD
+    if _is_local_host(host):
+        return None
+    if user and re.match(rb"\S*@", head[request.end() :]):
+        return _MAYBE_PASSWORD  # ``user:p@ss?tail@host``
+    return host
+
+
 def install() -> None:
     """Install the guard in this process (idempotent)."""
     global _installed
@@ -277,6 +332,8 @@ def install() -> None:
     real_getaddrinfo = socket.getaddrinfo
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
+    real_send = socket.socket.send
+    real_sendall = socket.socket.sendall
     real_sendto = socket.socket.sendto
     real_sendmsg = getattr(socket.socket, "sendmsg", None)
 
@@ -295,6 +352,21 @@ def install() -> None:
             _record(shown)
             raise NetworkBlocked(f"agentprobe sweep runs offline: connection to {shown} blocked")
 
+    def _check_data(sock: socket.socket, buffers: list[Any]) -> None:
+        # Every send is checked, not only a connection's first: a client keeps a connection
+        # to a proxy open, and asks it for another host later.
+        if sock.type != socket.SOCK_STREAM:
+            return
+        target = _proxy_target(buffers)
+        if target is not None:
+            _record(target)
+            # httpcore reads the reply even after a failed send: end that wait too.
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            raise NetworkBlocked(
+                f"agentprobe sweep runs offline: request to {target} through a proxy blocked"
+            )
+
     def connect(self: socket.socket, address: Any) -> None:
         _check(self, address)
         real_connect(self, address)
@@ -303,10 +375,19 @@ def install() -> None:
         _check(self, address)
         return real_connect_ex(self, address)
 
+    def send(self: socket.socket, data: Any, *args: Any) -> int:
+        _check_data(self, [data])
+        return real_send(self, data, *args)
+
+    def sendall(self: socket.socket, data: Any, *args: Any) -> None:
+        _check_data(self, [data])
+        real_sendall(self, data, *args)
+
     def sendto(self: socket.socket, data: Any, *args: Any) -> int:
         # sendto(data, address) or sendto(data, flags, address)
         if args:
             _check(self, args[-1])
+        _check_data(self, [data])
         return real_sendto(self, data, *args)
 
     def sendmsg(self: socket.socket, buffers: Any, *args: Any, **kwargs: Any) -> int:
@@ -314,6 +395,8 @@ def install() -> None:
         address = kwargs.get("address", args[2] if len(args) > 2 else None)
         if address is not None:
             _check(self, address)
+        buffers = list(buffers)  # asyncio passes an iterator
+        _check_data(self, buffers)
         assert real_sendmsg is not None
         return real_sendmsg(self, buffers, *args, **kwargs)  # type: ignore[no-any-return]
 
@@ -325,6 +408,8 @@ def install() -> None:
     urllib.request.getproxies = lambda: {}
     socket.socket.connect = connect  # type: ignore[assignment,method-assign]
     socket.socket.connect_ex = connect_ex  # type: ignore[assignment,method-assign]
+    socket.socket.send = send  # type: ignore[assignment,method-assign]
+    socket.socket.sendall = sendall  # type: ignore[assignment,method-assign]
     socket.socket.sendto = sendto  # type: ignore[assignment,method-assign]
     if real_sendmsg is not None:
         socket.socket.sendmsg = sendmsg  # type: ignore[assignment,method-assign]
