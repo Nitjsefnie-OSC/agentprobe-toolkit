@@ -56,7 +56,17 @@ jobs:
             curl -fsSL --max-time 60 https://raw.githubusercontent.com/CircleCI-Public/circleci-cli/main/install.sh | sudo bash
             circleci version
             circleci config validate .circleci/config.yml || echo "validate: exit $?"
-            run() { circleci local execute agent-fault-tests; }
+            # The CLI runs no job locally any more: run the job's steps in the image it names.
+            python3 -c '
+          import json, shlex, subprocess
+          job = json.loads(subprocess.check_output(["yq", "-o=json", ".jobs[\"agent-fault-tests\"]", ".circleci/config.yml"]))
+          steps = [s["run"] for s in job["steps"] if isinstance(s, dict) and "run" in s]
+          image = job["docker"][0]["image"]
+          script = "cp -r /src/. . && " + " && ".join(steps) + "; code=$?; ls -l agentprobe-results.xml; exit $code"
+          open("/tmp/job.sh", "w").write(shlex.join(["docker", "run", "--rm", "-v", "/tmp/demo:/src:ro", image, "bash", "-eo", "pipefail", "-c", script]))
+          '
+            cat /tmp/job.sh; echo
+            run() { bash /tmp/job.sh; }
           fi
           set +e
           run 2>&1 | tee /tmp/pass.log; pass=${PIPESTATUS[0]}
@@ -66,7 +76,7 @@ jobs:
           echo "passing project: exit $pass, broken project: exit $fail"
           find . -name '*.xml' -not -path './.git/*' -exec ls -l {} +
           [ "$pass" = 0 ] && [ "$fail" != 0 ] \
-            && grep -q '1 deselected' /tmp/pass.log && ! grep -q 'failed' /tmp/pass.log \
+            && grep -q '5 passed, 1 deselected' /tmp/pass.log \
             && grep -q '1 failed' /tmp/fail.log
   circleci:
     runs-on: ubuntu-latest
