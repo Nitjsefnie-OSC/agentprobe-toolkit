@@ -1,5 +1,5 @@
 ---
-description: Run LLM agent fault tests in GitHub Actions or any CI. AgentProbe Toolkit tests are ordinary pytest tests and need no model or API key with scripted agents.
+description: Run LLM agent fault tests in GitHub Actions, GitLab CI, CircleCI or any other CI. AgentProbe Toolkit tests are ordinary pytest tests and need no model or API key with scripted agents.
 ---
 
 # Run fault tests in CI
@@ -62,11 +62,61 @@ opening the log. Nothing is written outside GitHub Actions or when no test used 
 the text is HTML-escaped, and the summary stays under about 60,000 characters. With `pytest-xdist`,
 each worker adds its own section. *Since 1.11.*
 
+## GitLab CI
+
+Add this job to `.gitlab-ci.yml`:
+
+```yaml
+agent-fault-tests:
+  image: python:3.12
+  script:
+    - pip install "agentprobe-toolkit==1.12.0" pytest
+    # Point this at the folder with your fault tests. Tests marked `integration`
+    # (real models) are left out.
+    - pytest tests/ -m "not integration" --junitxml=agentprobe-results.xml
+  artifacts:
+    when: always  # keep the results of a failed run too
+    reports:
+      junit: agentprobe-results.xml
+```
+
+The job runs on every push, in the `test` stage; if your file lists its own `stages`, name one of
+them with `stage:`. The results are in the pipeline's **Tests** tab, and a merge request shows which
+tests newly fail.
+
+## CircleCI
+
+Copy this to `.circleci/config.yml`, or add the job and its workflow entry to the file you have:
+
+```yaml
+version: 2.1
+
+jobs:
+  agent-fault-tests:
+    docker:
+      - image: cimg/python:3.12
+    steps:
+      - checkout
+      - run: pip install "agentprobe-toolkit==1.12.0" pytest
+      # Point this at the folder with your fault tests. Tests marked `integration`
+      # (real models) are left out.
+      - run: pytest tests/ -m "not integration" --junitxml=agentprobe-results.xml
+      - store_test_results:  # runs after a failed test step too
+          path: agentprobe-results.xml
+
+workflows:
+  agent-fault-tests:
+    jobs:
+      - agent-fault-tests
+```
+
+The results are in the job's **Tests** tab.
+
 ## Real models in CI
 
 Tests that call a real model are slower, cost money and can vary between runs. A common split:
 
-- **Every push:** scripted or plain-Python agents, deterministic faults. Fast and free. The workflow above runs `-m "not integration"`; a marker on its own excludes nothing.
+- **Every push:** scripted or plain-Python agents, deterministic faults. Fast and free. The jobs above run `-m "not integration"`; a marker on its own excludes nothing.
 - **Nightly or on demand:** the tests that call a real model, marked `@pytest.mark.integration` and run with `-m integration`.
 
 Register the marker so a typo in its name is an error, not a silently selected test:
@@ -78,8 +128,8 @@ markers = ["integration: calls a real model"]
 addopts = "--strict-markers"
 ```
 
-A second workflow runs the integration tests on a schedule or by hand. Keep the provider key out of
-reach of other branches: in **Settings → Environments**, create an environment (here
+In GitHub Actions, a second workflow runs the integration tests on a schedule or by hand. Keep the
+provider key out of reach of other branches: in **Settings → Environments**, create an environment (here
 `integration`), allow only your default branch to deploy to it, and add the key as an
 *environment* secret there, not a repository secret. Any branch's workflow can read a repository
 secret; an environment secret reaches only jobs that run on a branch the environment allows.
