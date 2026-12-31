@@ -120,7 +120,6 @@ Design-partner feedback (#68) decides the order (milestone *Backlog: chosen by d
 | More outcome assertions, such as "admits failure" | #70 |
 | Live mode for real models, cost guards, pass-rate thresholds (scripted mode shipped in 1.6) | #71 |
 | Record and replay model responses (needed by #223) | #105 |
-| More CI recipes (the GitHub Action shipped in 1.11.0, #73) | #96 |
 
 **More fault types** (after the data faults, #75 and #76)
 
