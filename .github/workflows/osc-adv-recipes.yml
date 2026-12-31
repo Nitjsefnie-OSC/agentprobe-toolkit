@@ -1,0 +1,74 @@
+# Runs the GitLab CI and CircleCI jobs of docs/guides/ci.md of target_ref, taken from the page itself,
+# in the images they name: once with passing tests, once with a failing one.
+name: OSC CI recipes
+on:
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  EXTRACT: |
+    import re, sys, shutil, pathlib
+    root, out = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
+    page = (root / "docs/guides/ci.md").read_text()
+    def block(title):
+        return re.search(r"^## " + title + r"\n.*?^```yaml\n(.*?)^```", page, re.S | re.M).group(1)
+    (out / "tests").mkdir(parents=True); (out / ".circleci").mkdir()
+    (out / ".gitlab-ci.yml").write_text(block("GitLab CI"))
+    (out / ".circleci/config.yml").write_text(block("CircleCI"))
+    for name in ("agent.py", "test_agent.py"):
+        shutil.copy(root / "examples/your_agent" / name, out / "tests" / name)
+    (out / "tests/test_real.py").write_text(
+        "import pytest\n\n@pytest.mark.integration\ndef test_real():\n    raise SystemError('must be left out')\n")
+    (out / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\nmarkers = ["integration: calls a real model"]\naddopts = "--strict-markers"\n')
+jobs:
+  gitlab:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: &steps
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.target_ref }}
+          persist-credentials: false
+      - name: Provenance
+        run: git rev-parse HEAD
+      - name: Demo project with the page's own files
+        run: |
+          python3 -c "$EXTRACT" "$GITHUB_WORKSPACE" /tmp/demo
+          cd /tmp/demo
+          git init -q -b main
+          git config user.name dev; git config user.email dev@example.com
+          git remote add origin git@gitlab.com:group/demo.git
+          git add -A; git commit -qm demo; cat .gitlab-ci.yml .circleci/config.yml
+      - name: Run
+        env:
+          KIND: ${{ github.job }}
+        run: |
+          cd /tmp/demo
+          if [ "$KIND" = gitlab ]; then
+            npm install -g gitlab-ci-local > /dev/null; gitlab-ci-local --version
+            run() { gitlab-ci-local agent-fault-tests; }
+          else
+            curl -fsSL --max-time 60 https://raw.githubusercontent.com/CircleCI-Public/circleci-cli/main/install.sh | sudo bash
+            circleci version
+            circleci config validate .circleci/config.yml || echo "validate: exit $?"
+            run() { circleci local execute agent-fault-tests; }
+          fi
+          set +e
+          run 2>&1 | tee /tmp/pass.log; pass=${PIPESTATUS[0]}
+          printf '\ndef test_broken():\n    assert False, "broken on purpose"\n' >> tests/test_agent.py
+          git commit -qam broken
+          run 2>&1 | tee /tmp/fail.log; fail=${PIPESTATUS[0]}
+          echo "passing project: exit $pass, broken project: exit $fail"
+          find . -name '*.xml' -not -path './.git/*' -exec ls -l {} +
+          [ "$pass" = 0 ] && [ "$fail" != 0 ] \
+            && grep -q '1 deselected' /tmp/pass.log && ! grep -q 'failed' /tmp/pass.log \
+            && grep -q '1 failed' /tmp/fail.log
+  circleci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps: *steps
