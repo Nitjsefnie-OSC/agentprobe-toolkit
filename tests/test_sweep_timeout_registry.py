@@ -64,7 +64,7 @@ SCHEMAS = [
     },
 ]
 MODEL = ProviderModel().bind_tools(SCHEMAS)
-ORIGINAL = TOOLS
+ORIGINAL = id(TOOLS)  # a second name for the dict would be another lookup of the app
 SPEC = "tests.test_sweep_timeout_registry:TOOLS"
 # The module the sweep resolves SPEC to (pytest may have imported this file under
 # another name): every check reads its registry.
@@ -107,8 +107,9 @@ class _SlowAgent:
 @pytest.fixture(autouse=True)
 def _clean():
     MOD.REAL.clear()
+    original = MOD.TOOLS
     yield
-    MOD.TOOLS = MOD.ORIGINAL
+    MOD.TOOLS = original
     _intercept._prune()
 
 
@@ -144,7 +145,7 @@ def test_the_real_registry_object_comes_back_once_the_run_ends():
     agent.release.set()
     assert agent.finished.wait(10)
     _intercept._prune()  # what the next intercepted call or block does
-    assert MOD.TOOLS is MOD.ORIGINAL
+    assert id(MOD.TOOLS) == MOD.ORIGINAL
 
 
 def test_a_later_sweep_stubs_the_real_registry_not_the_lingering_copy():
@@ -155,21 +156,21 @@ def test_a_later_sweep_stubs_the_real_registry_not_the_lingering_copy():
         second.release.set()
         sweep(second, "Weather in Austin?", tools_from=[SPEC], include=["normal_call"])
         assert MOD.REAL == []  # the later sweep stubbed the real tools too
-        assert MOD.TOOLS is not MOD.ORIGINAL  # the first run is still going
+        assert id(MOD.TOOLS) != MOD.ORIGINAL  # the first run is still going
     finally:
         first.release.set()
         assert first.finished.wait(10)
     assert first.late == ["InterceptClosedError"]  # whichever sweep's stubs it found
     assert MOD.REAL == []
     _intercept._prune()
-    assert MOD.TOOLS is MOD.ORIGINAL
+    assert id(MOD.TOOLS) == MOD.ORIGINAL
 
 
 def test_a_finished_run_restores_at_once():
     agent = _SlowAgent()
     agent.release.set()
     sweep(agent, "Weather in Austin?", tools_from=[SPEC], include=["normal_call"])
-    assert MOD.TOOLS is MOD.ORIGINAL
+    assert id(MOD.TOOLS) == MOD.ORIGINAL
     assert MOD.REAL == []
 
 
@@ -192,7 +193,7 @@ def _settle_and_check(release, late, done):
     assert late == ["InterceptClosedError"]
     assert MOD.REAL == []
     _intercept._prune()
-    assert MOD.TOOLS is MOD.ORIGINAL
+    assert id(MOD.TOOLS) == MOD.ORIGINAL
 
 
 def test_a_follow_up_turn_that_times_out_keeps_the_stubs():
@@ -215,7 +216,7 @@ def test_a_follow_up_turn_that_times_out_keeps_the_stubs():
     assert [r.kind for r in report.results] == ["hang"], report.table()
     assert "follow-up question's turn was still running" in report.results[0].detail
     assert any("stopped" in n for n in report.notes), report.notes
-    assert MOD.TOOLS is not MOD.ORIGINAL
+    assert id(MOD.TOOLS) != MOD.ORIGINAL
     _settle_and_check(release, late, done)
 
 
@@ -232,7 +233,7 @@ def test_a_thread_left_by_a_finished_turn_is_refused():
 
     sweep(agent, "Weather in Austin?", tools_from=[SPEC], session="")
     assert started
-    assert MOD.TOOLS is not MOD.ORIGINAL
+    assert id(MOD.TOOLS) != MOD.ORIGINAL
     _settle_and_check(release, late, done)
 
 

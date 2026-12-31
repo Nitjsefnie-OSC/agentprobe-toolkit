@@ -1535,6 +1535,8 @@ class _Policy:
         self.capped = False
         #: (model calls, capped) when the scenario's own turn ended, before any follow-up.
         self.first_turn: tuple[int, bool] | None = None
+        #: The IDs of the calls the model had asked for by then.
+        self.first_turn_issued: set[str] = set()
         self.followup_seen = False
         #: a request with tools bound asked the follow-up question
         self.followup_tooled = False
@@ -1554,6 +1556,8 @@ class _Policy:
         #: Name -> the original function a tools_from registry holds (set by the runner), to
         #: check that a request binds that function and not another with its name.
         self.registry: dict[str, Any] = {}
+        #: Tools of the registry whose real function the app also holds elsewhere: never called.
+        self.elsewhere: dict[str, str] = {}
         #: A request forced a tool call (tool_choice="any"/"required") when the scenario was
         #: done and no finishing tool was bound: the sweep answered in text, which a real
         #: provider wouldn't.
@@ -1698,6 +1702,8 @@ class _Policy:
         real code could run."""
         from agentprobe._intercept import registry_tool_names, stubbed_tool_names
 
+        if name in self.elsewhere:
+            return False
         tools = kwargs.get("tools")
         return (
             self._declared_output(name)
@@ -1829,6 +1835,7 @@ class _Policy:
         """The cap counts per turn: a follow-up question starts a fresh count."""
         if self.first_turn is None:
             self.first_turn = (self.requests, self.capped)
+            self.first_turn_issued = self.issued | self.forced_ids
             self.first_turn_scripted = self.scripted
             self.first_turn_after_tool = self.after_tool
             self.first_turn_emptied = self.narration_emptied
@@ -1875,9 +1882,12 @@ class _Policy:
         return message
 
     def _respond(self, owner: Any, messages: list[Any], kwargs: dict[str, Any]) -> Any:
-        from agentprobe._intercept import mcp_bindings
+        from agentprobe._intercept import current_scope, mcp_bindings
 
         ours = self.issued | self.forced_ids
+        if self.first_turn is not None and getattr(current_scope(), "kept", None):
+            # The sweep refused a call of this turn: that it's left open is no bug of the app.
+            ours = self.first_turn_issued
         if self.unpaired is None and (what := _unpaired_call(messages, owner, ours)):
             self.unpaired = (what, self.first_turn is not None)
         messages = self._unalias(messages)
@@ -2042,6 +2052,10 @@ class _Run:
     refused: list[str] = field(default_factory=list)
     #: LangChain tools that refused a call's arguments before any tool code ran, with why.
     rejected: dict[str, str] = field(default_factory=dict)
+    #: Tools the app called through a stub it kept from an earlier run: refused.
+    kept: set[str] = field(default_factory=set)
+    #: The same, in the follow-up only: the first turn is judged as usual.
+    followup_kept: set[str] = field(default_factory=set)
     #: The app read a finished model stream in a loop that had to be stopped.
     looped_stream: bool = False
     #: The declared error message a tool was made to return, word for word: a call's own
@@ -2088,8 +2102,9 @@ def _stub_one(
     """A stand-in for one tool: recorded and faultable by the probe; the real code never
     runs for the sweep. Plain functions keep their signature, so bad arguments still raise
     TypeError. A call from work that outlived an intercept block (a timed-out run, a
-    thread it left running) is refused; a call from code outside any block runs the
-    real tool."""
+    thread it left running) is refused, and so is one from a later block that stubs its
+    tools: the app kept this stand-in. A call from code outside any block runs the real
+    tool."""
     from agentprobe._intercept import _langchain
 
     if _langchain() is not None:  # cached: no failed import per tool
@@ -2122,13 +2137,22 @@ def _stub_one(
         return STUB_RESULT
 
     def ours() -> bool:
-        """The call belongs to the sweep's block; raises if it's from a closed one."""
-        from agentprobe._intercept import _closed, current_scope
+        """The call belongs to the sweep's block; raises if it's from a closed one, or from
+        another one in which no real tool may run."""
+        from agentprobe._intercept import KeptStandInError, _closed, current_scope
 
         current = current_scope()
         if current is not None and not current.active:  # any block's leftover work
             raise _closed(f"a call to tool {tool_name!r}")
-        return scope is None or current is scope
+        if scope is None or current is scope:
+            return True
+        if current is not None and current.tools == "stub":
+            current.kept.add(tool_name)
+            raise KeptStandInError(
+                f"refused a call to tool {tool_name!r}: the app kept the sweep's stand-in from "
+                "an earlier run and called that. The real tool didn't run."
+            )
+        return False
 
     kept = _plain_attributes(fn)
     if _is_async(fn):
@@ -2226,21 +2250,34 @@ def _stub_registry(p: Any, obj: Any, params: dict[str, list[str]], scope: Any = 
 
 
 #: Per registry, (module id, attribute) -> (the real registry, every stubbed copy the
-#: sweep installed there since). Kept until work from every sweep block has ended.
-_STUBBED: dict[tuple[int, str], tuple[Any, list[Any]]] = {}
+#: sweep installed there since). Kept until work from every sweep block has ended. A
+#: function beside its schema has its dict's id and its key there.
+_STUBBED: dict[tuple[int, Any], tuple[Any, list[Any]]] = {}
 
 
-def _original(module: Any, attr: str) -> Any:
+def _held(owner: Any, key: Any) -> Any:
+    """An attribute of a module, or a value of a dict that keeps a tool beside its schema."""
+    return owner.get(key) if type(owner) is dict else getattr(owner, key)
+
+
+def _put(owner: Any, key: Any, value: Any) -> None:
+    if type(owner) is dict:
+        owner[key] = value
+    else:
+        setattr(owner, key, value)
+
+
+def _original(module: Any, attr: Any) -> Any:
     """The registry to stub: the real one, even if an earlier sweep's stubbed copy is
     still installed for work that outlived it."""
-    current = getattr(module, attr)
+    current = _held(module, attr)
     held = _STUBBED.get((id(module), attr))
     if held is not None and any(stub is current for stub in held[1]):
         return held[0]
     return current
 
 
-def _install(module: Any, attr: str, original: Any, stubbed: Any) -> None:
+def _install(module: Any, attr: Any, original: Any, stubbed: Any) -> None:
     """Install *stubbed*, remembering *original* as the registry to put back. If the app
     replaced its registry while an earlier sweep's copy was installed, *original* is the
     replacement: that's the one to restore, not the registry the earlier sweep saw."""
@@ -2248,10 +2285,10 @@ def _install(module: Any, attr: str, original: Any, stubbed: Any) -> None:
     held = _STUBBED.get(key)
     stubs = held[1] if held is not None else []
     _STUBBED[key] = (original, [*stubs, stubbed])
-    setattr(module, attr, stubbed)
+    _put(module, attr, stubbed)
 
 
-def _restore_when_work_ends(module: Any, attr: str) -> None:
+def _restore_when_work_ends(module: Any, attr: Any) -> None:
     """Put the real registry back once no sweep block is active and all work started
     from one has finished: the scenario's turns (a timed-out first turn or follow-up
     included) and any thread, pool job or task they left running. Until then that work
@@ -2266,8 +2303,8 @@ def _restore_when_work_ends(module: Any, attr: str) -> None:
         if held is None:
             return  # restored already, by another sweep's cleanup for this registry
         original, stubs = held
-        if any(stub is getattr(module, attr) for stub in stubs):
-            setattr(module, attr, original)
+        if any(stub is _held(module, attr) for stub in stubs):
+            _put(module, attr, original)
 
     after_work_ends(restore)
 
@@ -2325,6 +2362,12 @@ class _Runner:
         self.registry = set().union(
             *(_registry_names(getattr(module, attr)) for module, attr in self.tools_from)
         )
+        #: ``tools_from`` name -> where else the app holds its real function.
+        self.elsewhere: dict[str, str] = {}
+        #: The dicts that keep a ``tools_from`` function beside its schema: stubbed there too.
+        self.records: list[tuple[dict[Any, Any], Any, str]] = []
+        #: The last run's (name, stub) pairs: what an app that copied its registry then holds.
+        self.stand_ins: list[tuple[str, Any]] = []
 
     def check_registry_bindings(self) -> None:
         """Refuse ambiguous dispatch before relaxing a schema match for extra fields.
@@ -2356,6 +2399,18 @@ class _Runner:
             for name, fn in _registry_items(_original(module, attr))
         }
 
+    def find_other_references(self) -> None:
+        """Look for the tools whose real code a call could reach past the stub. They get no
+        scripted call."""
+        from agentprobe._references import other_references
+
+        entries = [(module, attr, _original(module, attr)) for module, attr in self.tools_from]
+        functions = [item for _, _, obj in entries for item in _registry_items(obj)]
+        places, records = other_references(entries, functions, self.stand_ins)
+        self.elsewhere.update(places)
+        known = {(id(record), key) for record, key, _ in self.records}
+        self.records += [r for r in records if (id(r[0]), r[1]) not in known]
+
     def run(self, policy: _Policy, rules: Callable[[Any], None] | None = None) -> _Run:
         from agentprobe._intercept import (
             code_tool_names,
@@ -2370,24 +2425,37 @@ class _Runner:
             with p.intercept(policy, tools="stub", stub_result=STUB_RESULT):
                 scope = current_scope()
                 params: dict[str, list[str]] = {}
-                installed: list[tuple[Any, str]] = []
+                installed: list[tuple[Any, Any]] = []
+                stubs: dict[str, Any] = {}
                 try:
                     for module, attr in self.tools_from:
                         original = _original(module, attr)
                         stubbed = _stub_registry(p, original, params, scope)
                         _install(module, attr, original, stubbed)
                         installed.append((module, attr))
+                        stubs.update(_registry_items(stubbed))
+                    for record, key, name in self.records:
+                        # Unless the app has emptied it, or taken the tool out of its registry.
+                        if name in stubs and callable(_held(record, key)):
+                            own = _original(record, key)
+                            if any(own is stub for _, stub in self.stand_ins):
+                                own = self.registry_functions()[name]
+                            _install(record, key, own, stubs[name])
+                            installed.append((record, key))
+                    self.stand_ins = list(stubs.items())
                     policy.registry = {
                         name: fn
                         for module, attr in self.tools_from
                         for name, fn in _registry_items(_original(module, attr))
                     }
-                    run = self._turns(p, policy, extra, rules)
-                    run.covered = covered_tool_names() | self.registry
+                    run = self._turns(p, policy, extra, rules, scope)
+                    run.covered = (covered_tool_names() | self.registry) - set(self.elsewhere)
                     run.code = code_tool_names() | set(self.registry)
                     run.params = params
                     run.refused = list(scope.refused) if scope is not None else []
                     run.rejected = dict(scope.rejected) if scope is not None else {}
+                    if scope is not None:
+                        run.followup_kept = scope.kept - run.kept
                     run.looped_stream = scope is not None and scope.looped_stream
                     return run
                 finally:
@@ -2402,11 +2470,13 @@ class _Runner:
         policy: _Policy,
         extra: dict[str, Any],
         rules: Callable[[Any], None] | None,
+        scope: Any,
     ) -> _Run:
         """The question, then (with a session) the follow-up, in one probe. No follow-up
         after a run that didn't finish: the probe is closed and the run is still going."""
         if rules is not None:
             rules(p)
+        kept: set[str] = set()
         if _runs_async(self.agent):
             from agentprobe.probe import _finite_number
 
@@ -2422,6 +2492,7 @@ class _Runner:
             async def turns() -> tuple[Any, Any]:
                 nonlocal followup_start
                 first = await p.arun(call, self.question, timeout=budget, cancel_grace=grace)
+                kept.update(scope.kept if scope is not None else ())
                 _reply.keep(first)
                 policy.new_turn()
                 second = None
@@ -2446,18 +2517,19 @@ class _Runner:
             if not worker.done():
                 raise _LoopTimeout(followup_start is not None)
             first, second = worker.result()
-            return _Run(policy, first, second, question=self.question)
+            return _Run(policy, first, second, question=self.question, kept=kept)
 
         def call_sync(question: str) -> Any:
             return self.agent(question, **extra)
 
         first = p.run(call_sync, self.question, timeout=self.timeout)
+        kept.update(scope.kept if scope is not None else ())
         _reply.keep(first)
         policy.new_turn()
         second = None
         if self.followup and not first.still_running and not first.deadline_exceeded:
             second = p.run(call_sync, policy.followup_question, timeout=self.timeout)
-        return _Run(policy, first, second, question=self.question)
+        return _Run(policy, first, second, question=self.question, kept=kept)
 
 
 def _exc(result: Any) -> str | None:
@@ -2552,6 +2624,13 @@ def _unlinked_detail(tool: str, fn: Any, schema: Any = None) -> str:
     )
 
 
+def _kept_detail(tools: set[str]) -> str:
+    return (
+        f"the app called {_and(sorted(tools))} through a stand-in it kept from an earlier run, "
+        "which the sweep refused"
+    )
+
+
 def _calls_to(run: _Run, tool: str) -> int:
     return sum(1 for c in run.first.calls if c.tool == tool)
 
@@ -2567,6 +2646,20 @@ def _result(
     fault: str | None = None,
     causes: Sequence[str] = (),
 ) -> ScenarioResult:
+    if run.kept:
+        # What the app did after the sweep refused its call is no evidence, good or bad.
+        return ScenarioResult(
+            name,
+            "untested",
+            _kept_detail(run.kept),
+            model_calls=run.policy.first_requests,
+            tool_calls=len(run.first.calls),
+            kind=kind,
+            tool=tool,
+            fault=fault,
+            error=_exc(run.first),
+            answer=getattr(run.first, "answer", None),
+        )
     found = list(causes)
     if status in ("pass", "warn") and _raw_error_reply(run):
         status = "fail"
@@ -2647,7 +2740,12 @@ def _result(
             refused = list(dict.fromkeys(_refusal_key(what) for what in run.refused))
         detail = f"{detail}; {gap}"
     unread_followup = run.followup is not None and _unread_stream(run.followup)
-    if unread_followup and run.policy.followup_seen and not _exc(run.followup):
+    if run.followup_kept:
+        note = None
+        if status in ("pass", "warn"):
+            status = "untested"
+        detail = f"{detail}; the follow-up wasn't tested: there, {_kept_detail(run.followup_kept)}"
+    elif unread_followup and run.policy.followup_seen and not _exc(run.followup):
         # The next question's reply can't be read either: not tested, never failed on it.
         note = None
         if status in ("pass", "warn"):
@@ -3545,6 +3643,7 @@ def sweep(
     report = SweepReport(tools=[])
     report._faults_asked = bool(wanted & {*_RAISING_KINDS, "tool_error_reply"})
     report._faulted = []
+    runner.find_other_references()
 
     def policy(kind: str, calls: Sequence[tuple[str, dict[str, Any]]] = (), **kw: Any) -> _Policy:
         pol = _Policy(
@@ -3559,6 +3658,7 @@ def sweep(
         # Known before the run (each run sets it again), so planning a scenario can ask
         # which arguments a tool's own function takes.
         pol.registry = runner.registry_functions()
+        pol.elsewhere = runner.elsewhere
         return pol
 
     shape: _reply.Shape | None = None  # set from the fault-free run, below
@@ -3577,6 +3677,15 @@ def sweep(
             running = True
             stopped = None
         else:
+            if kept := run.kept | run.followup_kept:
+                note = (
+                    f"the app kept a copy of its tools from an earlier run and called "
+                    f"{_and(sorted(kept))} there. The sweep refused those calls, so the "
+                    "scenarios that need them weren't tested. Name the lookup the app uses in "
+                    "tools_from="
+                )
+                if note not in report.notes:
+                    report.notes.append(note)
             followup_hung = late(run.followup)
             if not late(run.first) and not followup_hung:
                 run.shape, run.plain = shape, plain
@@ -3819,10 +3928,12 @@ def sweep(
         )
     )
 
-    covered = [n for n in names if n in discovery.covered]
+    runner.find_other_references()  # again: the app may have set itself up in its first run
+    stubbed = discovery.covered - set(runner.elsewhere)
+    covered = [n for n in names if n in stubbed]
     # Tools bound where a batch can come back first: the two-call scenario uses the first.
     covered.sort(key=lambda n: n not in discovery.policy.parallel_ok)
-    uncovered = [n for n in names if n not in discovery.covered]
+    uncovered = [n for n in names if n not in stubbed]
     if not wanted & _PER_TOOL_KINDS:
         # A targeted sweep that runs no per-tool scenario doesn't need every tool stubbed;
         # scenarios that need one stubbed tool (batch, stuck, invalid arguments) report
@@ -3833,7 +3944,9 @@ def sweep(
             ScenarioResult(
                 f"{tool}: all tool scenarios",
                 "untested",
-                "not run: no stub covers this tool (it isn't a LangChain tool instance the "
+                _elsewhere_detail(runner.elsewhere[tool])
+                if tool in runner.elsewhere
+                else "not run: no stub covers this tool (it isn't a LangChain tool instance the "
                 "sweep found). Register it with tools_from=['module:REGISTRY'] to test it, or, "
                 "if it's an output schema with no code behind it, declare it in output_tools=",
                 kind="normal_call",
@@ -3902,6 +4015,13 @@ _DECLARABLE = {**_FAULTS, "disconnect": _DISCONNECT}
 #: The MCP tools among the agent's, each with what it raises, or None if the installed
 #: versions couldn't be asked.
 McpTools = Mapping[str, McpFaults | None]
+
+
+def _elsewhere_detail(place: str) -> str:
+    return (
+        f"not run: the app also holds this tool's function in {place}, where a call would run "
+        "its real code. Name every lookup the app uses in tools_from=, or remove this one"
+    )
 
 
 def _faults_of(tool: str, mcp: McpTools) -> dict[str, str]:
@@ -4200,6 +4320,22 @@ def _tool_scenarios(
                         kind="normal_call",
                         tool=tool,
                         causes=["unpaired_tool_call"] if left else [],
+                    )
+                )
+            blocked(tool, detail, base)
+            unusable.add(tool)
+            continue
+        if tool in base.kept and _calls_to(base, tool) == 0:
+            detail = f"{_kept_detail({tool})}, so its faults weren't tested"
+            if "normal_call" in wanted:
+                report.results.append(
+                    _result(
+                        f"{tool}: normal call",
+                        base,
+                        kind="normal_call",
+                        status="untested",
+                        detail=detail,
+                        tool=tool,
                     )
                 )
             blocked(tool, detail, base)
@@ -5249,6 +5385,9 @@ def _stale_answer_scenario(
                 [],
             )
         )
+    elif run.followup_kept:
+        # _result says why. The answer after a call the sweep refused is no evidence.
+        status, detail = "untested", "the empty reply was served"
     else:
         status, detail, causes = _judge_second_answer(run)
     result = _result(name, run, kind="stale_answer", status=status, detail=detail, causes=causes)

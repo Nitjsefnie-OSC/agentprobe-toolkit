@@ -461,7 +461,7 @@ don't log or upload that output.
 **The sweep stops** instead of carrying on when continuing could be unsafe or meaningless:
 
 - a tool result reaches the model without going through a stub: some code answered the tool call
-  outside AgentProbe Toolkit, so real tool code may have run once (see *What isn't covered* below);
+  outside AgentProbe Toolkit, so real tool code may have run (see *What isn't covered* below);
 - a run doesn't finish within `timeout` (default 120 s). Its later model and tool calls are
   refused (see *Work that outlives the sweep*).
 
@@ -694,9 +694,27 @@ report = sweep(chat, "Weather in Austin?", tools_from=["my_app.tools:TOOLS"])
 `tools_from` takes `"module:attribute"` entries naming a dict of `{name: function}`, a list, or a
 single function. The stubs keep each function's signature, so arguments the model gets wrong still
 raise `TypeError` the way the real function would, and the plain data your app attached to it
-(`get_weather.tool_info = {...}`; *since 1.12*). If the agent copied the dict somewhere at
-import time, point at that copy instead; see
-[Use AgentProbe Toolkit with an existing app](existing-app.md#2-replace-names-where-theyre-used).
+(`get_weather.tool_info = {...}`; *since 1.12*).
+
+Name every place the app looks its tools up in. An agent module that does
+`from my_app.tools import TOOLS` holds the dict under its own name, and a call through that name
+would run the real tool:
+
+```py
+report = sweep(chat, "Weather in Austin?",
+               tools_from=["my_app.tools:TOOLS", "my_app.agent:TOOLS"])
+```
+
+*Since 1.13*, the sweep looks for such places before it calls a tool, and again after the agent's
+first run: a copy of the dict, a second name for it, a closure, a default argument or an object's
+attribute that holds the function. A tool it finds there is **never called**. It's reported as
+*not tested*, with the place. If the app copies the dict later, while it answers a tool call, its
+copy holds that run's stubs. Later scenarios refuse calls through it, and a note in the report says
+so.
+
+A function kept in a dict beside its name or its schema, such as `{"name": "charge", "fn": charge}`,
+needs no entry. The sweep puts its stub there too while it runs, so the tool is tested whether the
+app calls it from there or not.
 
 ### Tool schemas with a field the app removes
 
@@ -718,8 +736,7 @@ must still be in the schema. A declared name that no bound schema has is noted i
 misspelling doesn't go unnoticed.
 
 With `extra_tool_args`, the sweep refuses a second, unregistered dict in the registry's module
-that contains a callable under the same name. Register both maps if the app uses both. Check
-other modules, closures and cached function references yourself. Those can still bypass a stub.
+that contains a callable under the same name. Register both maps if the app uses both.
 
 ## Agents that call LiteLLM
 
@@ -809,10 +826,19 @@ sweep](#work-that-outlives-the-sweep)). One intercept block can be active at a t
 The sweep stubs tools at the places it can see before anything runs. It can't see:
 
 - **references taken before the sweep started**, such as `charge = charge_tool.func` stored in a
-  module and called directly. If such a call answers a tool call, the sweep stops after that one
-  call and reports it. Register the function's registry with `tools_from` instead.
+  module and called directly. Register the function's registry with `tools_from` instead.
 - **plain functions** the agent runs itself, unless named with `tools_from`. Their scenarios are
   skipped as not tested, and never run.
+- **a `tools_from` function called by its own name**, such as `from my_app.tools import charge` and
+  then `charge(...)`. Every function is a global somewhere, so that alone doesn't show that the
+  app calls it there. The same goes for a method called on its class or object, for a class named
+  as a tool, and for the function itself (not the dict's stub of it) that the app takes only while
+  it answers a tool call. The sweep doesn't look into a paused generator or coroutine either.
+
+Such a call runs the real code. The sweep notices it only when the call's result reaches the model:
+it then reports it and stops once that run of the agent has ended, so the real code can have run
+more than once by then. If the app returns its own reply without sending the result to the model,
+the sweep goes on, and a later scenario can run the real code again.
 
 ## Work that outlives the sweep
 

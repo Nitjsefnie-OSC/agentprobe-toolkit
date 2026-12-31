@@ -167,7 +167,12 @@ def search_any(**kwargs) -> str:
     raise AssertionError("the real tool ran")
 
 
-CATCH_ALL = {"search": search_any, "lookup": lookup}
+def lookup_any(key: str) -> str:
+    raise AssertionError("the real tool ran")
+
+
+# Its own functions: a tool in two registries needs both named in tools_from (#304).
+CATCH_ALL = {"search": search_any, "lookup": lookup_any}
 
 
 def catch_all_app(question: str) -> str:
@@ -329,7 +334,11 @@ def ask_user(question: str) -> str:
     raise AssertionError("the real tool ran")
 
 
-ASKING = {"ask_user": ask_user, "search": search}
+def search_after_asking(q: str) -> str:
+    raise AssertionError("the real tool ran")
+
+
+ASKING = {"ask_user": ask_user, "search": search_after_asking}
 
 
 def asking_app(question: str) -> str:
