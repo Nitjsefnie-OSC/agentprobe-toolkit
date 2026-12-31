@@ -447,6 +447,11 @@ class EndlessStreamError(AgentProbeError):
     records it instead of stopping the test."""
 
 
+class KeptStandInError(AgentProbeError):
+    """The app called a sweep's stand-in that it kept from an earlier run. The app gets it
+    as the tool's error, so a run records it instead of stopping the sweep."""
+
+
 class InterceptClosedError(ProbeError):
     """A model or tool call came from work that outlived its intercept block (a run past
     its deadline, or a thread, thread-pool job or task the agent left running): it is
@@ -488,6 +493,8 @@ class _Scope:
         self.refused: list[str] = []
         #: LangChain tools that refused a call's arguments, so no tool code ran: name to why.
         self.rejected: dict[str, str] = {}
+        #: Tools called through a stand-in the app kept from an earlier block: refused.
+        self.kept: set[str] = set()
         #: The app kept reading a finished OpenAI SDK stream in a loop (see _Stream).
         self.looped_stream = False
         #: Done-checks for runs that outlived the block (the probe's timed-out runs).
