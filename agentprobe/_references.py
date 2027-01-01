@@ -235,7 +235,10 @@ def _passes_through(obj: Any) -> bool:
 def _bookkeeping(obj: Any) -> bool:
     if isinstance(obj, types.FunctionType):
         return obj.__code__.co_filename.startswith(_HERE)
-    owner = dict.get(obj, "__name__") if _is_namespace(obj) else type(obj).__module__
+    if _is_namespace(obj):
+        owner = dict.get(obj, "__name__")
+    else:
+        owner = (obj if isinstance(obj, type) else type(obj)).__module__
     return str(owner).partition(".")[0] in _BOOKKEEPING
 
 

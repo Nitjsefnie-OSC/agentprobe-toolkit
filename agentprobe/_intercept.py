@@ -452,6 +452,16 @@ class KeptStandInError(AgentProbeError):
     as the tool's error, so a run records it instead of stopping the sweep."""
 
 
+class RealToolError(AgentProbeError):
+    """The app called a tool's real function, past the sweep's stub. The app gets it as the
+    tool's error, before the function's first line runs."""
+
+
+#: How an app can reach a tool past this run's stub, as a report says it.
+KEPT = "through a stand-in it kept from an earlier run"
+OWN_NAME = "directly, not through tools_from"
+
+
 class InterceptClosedError(ProbeError):
     """A model or tool call came from work that outlived its intercept block (a run past
     its deadline, or a thread, thread-pool job or task the agent left running): it is
@@ -493,8 +503,8 @@ class _Scope:
         self.refused: list[str] = []
         #: LangChain tools that refused a call's arguments, so no tool code ran: name to why.
         self.rejected: dict[str, str] = {}
-        #: Tools called through a stand-in the app kept from an earlier block: refused.
-        self.kept: set[str] = set()
+        #: Tools the app called past this block's stub, and how (KEPT, OWN_NAME): refused.
+        self.kept: dict[str, str] = {}
         #: The app kept reading a finished OpenAI SDK stream in a loop (see _Stream).
         self.looped_stream = False
         #: Done-checks for runs that outlived the block (the probe's timed-out runs).

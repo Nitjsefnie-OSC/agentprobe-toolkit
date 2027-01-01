@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import sys
+import threading
 import types
 import weakref
 from collections.abc import Callable, Iterator
@@ -473,22 +474,284 @@ def test_what_no_call_goes_through_does_not_count(app: Any) -> None:
     assert app.RUNS == [] and local
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="a global is not searched (#334)")
-def test_a_tool_called_by_its_own_name_never_runs(app: Any) -> None:
-    """The app answers by itself, so no result reaches the model to show the call."""
+def _by_name(call: Callable[..., Any], catches: Any = TypeError) -> Callable[[str], str]:
+    """An agent that runs the model's call with *call* and answers by itself, so no result
+    reaches the model to show the call."""
 
     def agent(question: str) -> str:
         reply = ProviderModel().bind_tools([SCHEMA]).invoke([HumanMessage(question)])
         if not reply.tool_calls:
             return str(reply.content) or "Sorry, no answer."
         try:
-            app.charge(**reply.tool_calls[0]["args"])
-        except TypeError:
+            call(**reply.tool_calls[0]["args"])
+        except catches:
             return "Sorry, that didn't work."
         return "Your order is paid."
 
-    report = sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"])
+    return agent
+
+
+#: Before Python 3.12 nothing shows such a call.
+needs_monitoring = pytest.mark.xfail(
+    sys.version_info < (3, 12), strict=True, raises=AssertionError, reason="no sys.monitoring"
+)
+
+
+def _assert_refused(report: Any, app: Any) -> None:
     assert app.RUNS == [], f"the sweep ran the real tool: {report.table()}"
+    rows = [r for r in report.results if r.tool == "charge"]
+    assert rows and {r.status for r in rows} == {"untested"}, report.table()
+    assert "called charge directly" in report.result("charge: normal call").detail, rows
+    assert not report.complete
+    (note,) = [note for note in report.notes if "called the function of charge" in note]
+    assert "tools_from=" in note
+
+
+@needs_monitoring
+@pytest.mark.parametrize("catches", [TypeError, Exception])
+def test_a_tool_called_by_its_own_name_never_runs(app: Any, catches: Any) -> None:
+    agent = _by_name(lambda **args: app.charge(**args), catches)
+    _assert_refused(sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"]), app)
+    assert app.charge("7") == "charged 7", "with no sweep running, the function works again"
+
+
+OTHER_TOOLS = """
+import functools
+
+def logged(fn):
+    def wrapper(order: str) -> str:
+        RUNS.append(fn.__name__)
+        return fn(order)
+    return wrapper
+
+def wrapped(fn):
+    return functools.wraps(fn)(logged(fn))
+
+def traced(fn):
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        RUNS.append("traced")
+        return fn(*args, **kwargs)
+    return wrapper
+
+class Retry:
+    def __init__(self, fn):
+        functools.update_wrapper(self, fn)
+    def __call__(self, *args, **kwargs):
+        return self.__wrapped__(*args, **kwargs)
+
+class Shop:
+    def charge(self, order: str) -> str:
+        RUNS.append(order)
+    def __call__(self, order: str) -> str:
+        RUNS.append(order)
+    @classmethod
+    def charge_class(cls, order: str) -> str:
+        RUNS.append(order)
+    @traced
+    def charge_traced(self, order: str) -> str:
+        RUNS.append(order)
+
+async def acharge(order: str) -> str:
+    RUNS.append(order)
+
+def stream(order: str):
+    RUNS.append(order)
+    yield order
+
+def make(prefix):
+    def charge(order: str) -> str:
+        RUNS.append(prefix + order)
+    return charge
+
+shop = Shop()
+other = Shop()
+"""
+
+
+@needs_monitoring
+@pytest.mark.parametrize(
+    ("tool", "call"),
+    [
+        ("logged(charge)", "TOOL(**args)"),
+        ("wrapped(charge)", "charge(**args)"),
+        ("functools.lru_cache(charge)", "TOOL(**args)"),
+        ("shop.charge", "shop.charge(**args)"),
+        ("Shop.charge_class", "shop.charge_class(**args)"),
+        ("shop.charge_traced", "shop.charge_traced(**args)"),
+        ("Retry(charge)", "charge(**args)"),
+        ("shop", "shop(**args)"),
+        ("acharge", "asyncio.run(acharge(**args))"),
+        ("stream", "list(stream(**args))"),
+        ("make('a')", "TOOL(**args)"),
+    ],
+)
+def test_each_kind_of_tool_called_directly_never_runs(app: Any, tool: str, call: str) -> None:
+    exec(OTHER_TOOLS + f"\nimport asyncio\nTOOL = {tool}\nTOOLS = {{'charge': TOOL}}", vars(app))
+    refused: list[str] = []
+
+    def direct(**args: Any) -> Any:
+        try:
+            return eval(call, vars(app), {"args": args})
+        except Exception as exc:
+            refused.append(type(exc).__name__)
+            raise
+
+    report = sweep(_by_name(direct), "Charge order 42", tools_from=["shop_tools:TOOLS"])
+    assert "RealToolError" in refused, report.table()
+    assert app.RUNS == [], f"the sweep ran the real tool: {report.table()}"
+    rows = [r for r in report.results if r.tool == "charge"]
+    assert rows and {r.status for r in rows} == {"untested"}, report.table()
+    eval(call, vars(app), {"args": {"order": "7"}})
+    assert app.RUNS, "with no sweep running, the function works again"
+
+
+@pytest.mark.parametrize(
+    ("tool", "other"),
+    [
+        ("logged(charge)", "logged(note)"),
+        ("wrapped(charge)", "wrapped(note)"),
+        ("shop.charge", "other.charge"),
+        ("shop.charge_traced", "other.charge_traced"),
+        ("shop", "other"),
+        ("make('a')", "make('b')"),
+    ],
+)
+def test_a_function_that_shares_a_tools_code_still_runs(app: Any, tool: str, other: str) -> None:
+    """A decorator's wrapper, a method and a factory's function are one code object each."""
+    exec(OTHER_TOOLS + "\ndef note(order): pass", vars(app))
+    exec(f"TOOLS, other_one = {{'charge': {tool}}}, {other}", vars(app))
+    agent = _agent(lambda name: app.TOOLS[name])
+
+    def answer(question: str) -> str:
+        app.other_one("42")
+        return agent(question)
+
+    report = sweep(answer, "Charge order 42", tools_from=["shop_tools:TOOLS"])
+    report.assert_ok()
+    assert app.RUNS and "charge" not in app.RUNS and "a42" not in app.RUNS
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="no sys.monitoring")
+@pytest.mark.parametrize("first", ["the model", "the tool"])
+@pytest.mark.parametrize("ends", ["error", "no answer"])
+def test_a_first_run_that_ends_at_a_refusal_is_not_tested(app: Any, first: str, ends: str) -> None:
+    """The sweep made that run fail, so it says nothing about the app."""
+
+    def agent(question: str) -> str:
+        reply = ""
+        if first == "the model":
+            reply = str(ProviderModel().invoke([HumanMessage(question)]).content)
+        with contextlib.nullcontext() if ends == "error" else contextlib.suppress(Exception):
+            return reply + app.charge("42")
+        return ""
+
+    report = sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"])
+    assert app.RUNS == []
+    (row,) = report.results
+    assert (row.kind, row.status) == ("baseline", "untested") and "charge directly" in row.detail
+    assert not report.complete and any("tools_from=" in note for note in report.notes)
+
+
+def test_naming_the_place_of_a_direct_call_tests_the_tool(app: Any) -> None:
+    sys.modules["shop_agent"].charge = app.charge  # type: ignore[attr-defined]
+    agent = _agent(lambda name: sys.modules["shop_agent"].charge)
+    spec = ["shop_tools:TOOLS", "shop_agent:charge"]
+    sweep(agent, "Charge order 42", tools_from=spec).assert_ok()
+    assert app.RUNS == []
+
+
+@needs_monitoring
+def test_a_direct_call_in_the_follow_up_is_refused(app: Any) -> None:
+    asked: set[str] = set()
+
+    def agent(question: str, session_id: str) -> str:
+        if session_id in asked:
+            app.charge("42")
+        asked.add(session_id)
+        return _agent(lambda name: app.TOOLS[name])(question)
+
+    report = sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"], session="session_id")
+    assert app.RUNS == [] and not report.failures, report.table()
+    row = next(r for r in report.results if r.kind == "normal_call")
+    assert "follow-up wasn't tested: there, the app called charge directly" in row.detail, row
+
+
+@needs_monitoring
+def test_work_that_outlives_the_sweep_is_refused_too(app: Any) -> None:
+    go, done = threading.Event(), threading.Event()
+    errors: list[Exception] = []
+
+    def late() -> None:
+        go.wait(30)
+        try:
+            app.charge("42")
+        except Exception as exc:
+            errors.append(exc)
+        done.set()
+
+    def agent(question: str) -> str:
+        if not threads:
+            threads.append(threading.Thread(target=late, daemon=True))
+            threads[0].start()
+        return _agent(lambda name: app.TOOLS[name])(question)
+
+    threads: list[threading.Thread] = []
+    sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"], include=["normal_call"])
+    go.set()
+    assert done.wait(30)
+    threads[0].join(30)
+    assert app.RUNS == [] and [type(e).__name__ for e in errors] == ["InterceptClosedError"]
+
+
+def test_a_thread_the_app_leaves_running_does_not_make_a_tool_untested(app: Any) -> None:
+    """What the sweep holds of the tools until that thread ends isn't a place in the app."""
+    go = threading.Event()
+    threads: list[threading.Thread] = []
+
+    def agent(question: str) -> str:
+        if not threads:
+            threads.append(threading.Thread(target=go.wait, args=(30,), daemon=True))
+            threads[0].start()
+        return _agent(lambda name: app.TOOLS[name])(question)
+
+    try:
+        sweep(agent, "Charge order 42", tools_from=["shop_tools:TOOLS"]).assert_ok()
+    finally:
+        go.set()
+        threads[0].join(30)
+    assert app.RUNS == []
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="no sys.monitoring")
+@pytest.mark.parametrize("free", [(), (3,), (3, 4)])
+def test_the_sweep_takes_a_free_monitoring_id_and_gives_it_back(app: Any, free: Any) -> None:
+    """With none free, the search for other references is all there is, as before 3.12."""
+    monitoring: Any = sys.monitoring  # type: ignore[attr-defined]
+    used = lambda: {i: monitoring.get_tool(i) for i in range(6)}  # noqa: E731
+    before = used()
+    seen: list[dict[int, str | None]] = []
+    taken = [i for i in (3, 4) if i not in free and before[i] is None]
+    for i in taken:
+        monitoring.use_tool_id(i, "another tool")
+    try:
+        at_start = used()
+
+        def call(**args: Any) -> None:
+            seen.append(used())
+            app.charge(**args)
+
+        sweep(_by_name(call), "Charge order 42", tools_from=["shop_tools:TOOLS"])
+        assert used() == at_start
+        assert monitoring.get_local_events(5, app.charge.__code__) == 0
+    finally:
+        for i in taken:
+            monitoring.free_tool_id(i)
+    assert seen and all(
+        {i for i in range(6) if now[i] != at_start[i]} == ({max(free)} if free else set())
+        for now in seen
+    )
+    assert bool(app.RUNS) == (not free)
 
 
 def test_a_single_function_is_found_where_another_module_imports_it(app: Any) -> None:

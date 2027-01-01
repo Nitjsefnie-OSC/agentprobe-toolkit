@@ -756,6 +756,21 @@ attribute that holds the function. A tool it finds there is **never called**. It
 copy holds that run's stubs. Later scenarios refuse calls through it, and a note in the report says
 so.
 
+*Since 1.13*, on Python 3.12 and later, the sweep also refuses a call to the function itself, such
+as `from my_app.tools import charge` and then `charge(...)`. The app gets an error before the
+function's first line runs, and each scenario where that happens is *not tested*, even if the app
+catches the error. The app's own calls count too, such as a lookup before it asks the model. To
+test such an app, name the place it calls the function from as well:
+
+```py
+report = sweep(chat, "Weather in Austin?",
+               tools_from=["my_app.tools:TOOLS", "my_app.agent:get_weather"])
+```
+
+Such a call may come from an async function, a method or a function with a decorator. The sweep
+uses `sys.monitoring` for this, with an ID that no debugger, profiler or coverage tool has (4 or
+3), and gives it back afterwards.
+
 A function kept in a dict beside its name or its schema, such as `{"name": "charge", "fn": charge}`,
 needs no entry. The sweep puts its stub there too while it runs, so the tool is tested whether the
 app calls it from there or not.
@@ -873,11 +888,14 @@ The sweep stubs tools at the places it can see before anything runs. It can't se
   module and called directly. Register the function's registry with `tools_from` instead.
 - **plain functions** the agent runs itself, unless named with `tools_from`. Their scenarios are
   skipped as not tested, and never run.
-- **a `tools_from` function called by its own name**, such as `from my_app.tools import charge` and
-  then `charge(...)`. Every function is a global somewhere, so that alone doesn't show that the
-  app calls it there. The same goes for a method called on its class or object, for a class named
-  as a tool, and for the function itself (not the dict's stub of it) that the app takes only while
-  it answers a tool call. The sweep doesn't look into a paused generator or coroutine either.
+- **a `tools_from` function called by its own name on Python 3.11**, or when other tools use both
+  monitoring IDs. Every function is a global somewhere, so that alone doesn't show that the app
+  calls it there. The same goes for a method called on its class or object, and for the function
+  itself (not the dict's stub of it) that the app takes only while it answers a tool call. The
+  sweep doesn't look into a paused generator or coroutine either.
+- **a tool whose own code the sweep can't name**, on any Python: a class, a `functools.partial`, a
+  function written in C, a method called on another object of its class, and a function inside a
+  decorator that doesn't use `functools.wraps`.
 
 Such a call runs the real code. The sweep notices it only when the call's result reaches the model:
 it then reports it and stops once that run of the agent has ended, so the real code can have run
