@@ -80,9 +80,11 @@ agent-fault-tests:
       junit: agentprobe-results.xml
 ```
 
-The job runs on every push, in the `test` stage; if your file lists its own `stages`, name one of
-them with `stage:`. The results are in the pipeline's **Tests** tab, and a merge request shows which
-tests newly fail.
+The job runs on every push to a branch, in the `test` stage; if your file lists its own `stages`, name
+one of them with `stage:`. Without `workflow: rules`, GitLab leaves a job that has no `rules` out of
+merge request pipelines: if your project runs only those, add
+`rules: [{if: $CI_PIPELINE_SOURCE == "merge_request_event"}]` to the job.
+The results are in the pipeline's **Tests** tab, and a merge request shows which tests newly fail.
 
 ## CircleCI
 
