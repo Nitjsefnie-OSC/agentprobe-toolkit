@@ -61,6 +61,8 @@ def _short(value: Any, limit: int = 200, redactor: Redactor | None = None) -> st
             value = _mask_binary(value)
         except Exception:  # noqa: BLE001 - an odd container: show it as it is, redacted
             pass
+        if type(value) is str:  # before repr: the quotes it escapes end keys and values
+            value = redactor.preview(value, limit)
     try:
         text = repr(value)
     except Exception as exc:  # noqa: BLE001 - repr of arbitrary user objects
