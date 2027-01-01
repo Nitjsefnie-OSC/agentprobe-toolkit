@@ -4,11 +4,13 @@
 
 ### Added
 - [Run fault tests in CI](docs/guides/ci.md) has a ready-to-copy job for GitLab CI and one for CircleCI. Like the GitHub Actions recipe, each installs an exact version, leaves out tests that call a real model, and shows the results in the CI's own test view (#73).
+- `assert_answer_empty()` passes when the agent finished and returned an empty answer, for an agent that is meant to say nothing in some case (#154). Whitespace counts as empty unless `strict=True`. `None`, a crash, and a last message with no text but a tool call, a refusal, audio or an image fail, each with its own message; a run without a final answer, or an answer AgentProbe can't read, is unassessed. The other answer assertions still fail on a blank answer.
 
 ### Fixed
 - The `agentprobe sweep` report lists hosts blocked in `fork` workers. They were blocked before too, but left out of the report (#319).
 - `sweep()` now tests apps that call a tool before they ask the model, such as an agent that always looks the question up first. When that first result went to the model as a tool message, the scripted model took it as the answer to its own call and never made one. The unknown-tool and invalid-arguments scenarios then passed without being tested, tool faults warned that "the model never saw this failure", and the two-call and narration scenarios weren't tested. Faults that happen once (the two-call batch, `slow_tool=` and a declared error message) now hit a call the model asked for, not the app's own. An app of this kind that passed may now fail: the scenario didn't run before.
 - Sweep: a `tools_from` tool that the app also reaches another way (a copy of the registry, another module's import of it, a closure, an object's attribute) is never called. It's reported as not tested, with the place to name in `tools_from`. A function in a dict beside its name or schema (`{"name": "charge", "fn": charge}`) is stubbed there too, so its tool is still tested. Before, its real code ran in the tool's normal call, and then the sweep stopped (#304).
+- A streamed OpenAI-style chunk whose `content` is a list of blocks, with the model's thinking beside its text, counts as text. It was read as nothing, so the answer came out blank.
 
 ## [1.12.0] - 2026-12-31
 

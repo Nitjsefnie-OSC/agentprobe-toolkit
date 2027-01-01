@@ -221,6 +221,6 @@ The `gen_ai.*` names follow OpenTelemetry's [GenAI semantic conventions](https:/
 
 > A probe passes only when every required scenario was exercised and every required assertion passed. Unassessed results, errors and missing evidence never pass.
 
-Answer assertions require an actual answer. If the agent crashed, returned `None`, is still running, or was cancelled, `assert_answer_contains` **and** `assert_answer_not_contains` both fail or are unassessed: "no answer" is never treated as "an answer without the claim".
+Answer assertions require an actual answer. If the agent crashed, returned `None`, is still running, or was cancelled, `assert_answer_contains` **and** `assert_answer_not_contains` both fail or are unassessed: "no answer" is never treated as "an answer without the claim". Where an empty answer is the right one, check that with [`assert_answer_empty()`](reference/assertions.md#when-the-right-answer-is-empty).
 
 Assertions raise immediately, and are also recorded. Catching an `AssertionError` inside the block does not make the gate pass.
