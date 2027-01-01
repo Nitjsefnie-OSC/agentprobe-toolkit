@@ -16,7 +16,7 @@ def _first_calls(n: int) -> str:
 
 @dataclass
 class _Action:
-    kind: str  # "raise" | "delay" | "return" | "change"
+    kind: str  # "raise" | "delay" | "return" | "change" | "stale"
     exc: BaseException | None = None
     seconds: float = 0.0
     value: Any = None
@@ -40,6 +40,12 @@ class _Rule:
     offered: int = 0  # calls that reached this rule (not consumed by earlier rules)
     # Why a data fault left calls as they were: each reason once (a dict keeps the order).
     unchanged: dict[str, None] = field(default_factory=dict)
+    # Set for ``stale()``: whether the earlier call must have equal arguments.
+    same_args: bool | None = None
+
+    @property
+    def spent(self) -> bool:
+        return self.planned is not None and self.offered >= self.planned
 
 
 def _evidence(rule: _Rule, calls_to_tool: int) -> ScenarioEvidence:

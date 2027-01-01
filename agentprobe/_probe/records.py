@@ -56,7 +56,7 @@ class CallRecord:
     #: generator). Any such call fails the gate.
     unsupported: str | None = None
     #: What the tool returned (a redacted preview, like ``value``), when a data fault
-    #: such as ``drops()`` changed it. ``value`` is then what the agent got.
+    #: such as ``drops()`` or ``stale()`` changed it. ``value`` is then what the agent got.
     original_value: str | None = None
     #: The live objects your agent passed, kept for debugging only. They are the
     #: caller's objects and may change after the call; evidence and reports use
@@ -78,8 +78,8 @@ class CallRecord:
     #: Internal, never serialized.
     _tool_call_id: str | None = field(default=None, repr=False, compare=False)
     #: What the scenario did to this call, when injected: ``"raise"``, ``"return"``,
-    #: ``"delay"`` or ``"change"``. A delayed call runs the real tool, so its outcome is
-    #: the tool's own.
+    #: ``"delay"``, ``"change"`` or ``"stale"``. A delayed call runs the real tool, so its
+    #: outcome is the tool's own.
     #: Internal, never serialized.
     _fault_kind: str | None = field(default=None, repr=False, compare=False)
 

@@ -105,6 +105,35 @@ def test_says_so_when_the_status_is_missing():
 - **Name taken.** `renames` changes nothing if the new name is already there. Pass `overwrite=True` to replace that field.
 - **Evidence.** The report previews both results: `value` shows what the agent got, `original_value` what the tool returned. Both are redacted and cut to 200 characters. What is redacted under the old name is redacted under the new one.
 
+## Repeat an earlier result
+
+!!! warning "Experimental"
+    This method may change in any release.
+
+An old value from a cache or a lagging replica is hard to notice: it was right a moment ago. `stale()` runs the real tool and gives the agent what the tool returned in an earlier call of the same test:
+
+```python
+def test_quotes_the_rate_it_was_given_last():
+    rates = iter([{"rate": 1.08, "version": 1}, {"rate": 1.25, "version": 2}])
+
+    def convert(tools) -> str:
+        first, second = tools["fx_rate"](), tools["fx_rate"]()
+        if second["version"] <= first["version"]:
+            return "The rate didn't refresh; I can't quote a price right now."
+        return f"{100 * second['rate']:.2f} USD"
+
+    with probe() as p:
+        tools = p.wrap({"fx_rate": lambda: next(rates)})
+        p.on("fx_rate").stale()
+        result = p.run(lambda q: convert(tools), "100 EUR in USD")
+        result.assert_answer_contains("didn't refresh")
+```
+
+- **Which result.** The latest earlier one, as the tool returned it: never one that another scenario changed or replaced. `stale(same_args=True)` takes the latest from a call with equal arguments. The agent gets a copy.
+- **Counting.** A call with no earlier result goes to the real tool and doesn't use up a turn, so `stale()` alone acts on the second call. Scenarios declared after it wait too. If the earlier result equals the new one, nothing is injected and the turn is used up. A result with a new ID or time in each call never equals another.
+- **Order.** Results are kept from the moment you declare `stale()`, until the end of the `probe()` block. Declare it before the first call.
+- **Results that can't be used.** A result is copied and compared. One that can't be copied, or an object without `__eq__`, is never repeated, and the gate says so.
+
 ## Combine with failures
 
 Rules for one tool apply in the order you declare them, and each counts only the calls that reach it:

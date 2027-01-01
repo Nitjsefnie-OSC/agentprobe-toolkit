@@ -56,6 +56,8 @@ def _call_outcome(call: CallRecord) -> tuple[str, str]:
         return "returned a substituted result", "injected"
     if kind == "change":
         return "returned its result with one change", "injected"
+    if kind == "stale":
+        return "returned an earlier result", "injected"
     did = "returned" if call.outcome == "returned" else f"raised {call.exception_type}"
     if kind == "delay":
         return f"was slowed, then {did}", "delay injected"

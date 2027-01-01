@@ -207,7 +207,7 @@ With OpenTelemetry installed (the `observability` extra, or your own SDK setup),
 | `gen_ai.tool.name` | the tool's name |
 | `gen_ai.tool.type` | `function` |
 | `agentprobe.fault.injected` | `true` when a scenario acted on this call |
-| `agentprobe.fault.kind` | `error`, `return`, `delay` or `change` (a data fault such as `drops()`; only when injected) |
+| `agentprobe.fault.kind` | `error`, `return`, `delay`, `change` (a data fault such as `drops()`) or `stale` (only when injected) |
 | `agentprobe.scenario.id` | the scenario's `rule_id`, the same number as in the report (only when injected) |
 | `agentprobe.fault.injection` | which of that scenario's injections this was: 1, 2, ... (only when injected) |
 | `error.type` | the exception's class name, when the call raised (an injected fault or a real error) |

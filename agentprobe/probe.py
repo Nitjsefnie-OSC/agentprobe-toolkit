@@ -66,12 +66,16 @@ from agentprobe._probe.agent import (
 )
 from agentprobe._probe.answer import _answer_text
 from agentprobe._probe.changes import (
+    _arguments_key,
     _changer,
     _drop,
     _Edit,
+    _keep,
     _null,
+    _Output,
     _path_parts,
     _rename,
+    _replay,
     _retype,
     _truncate,
     _Unchanged,
@@ -116,7 +120,19 @@ _tracer = get_tracer(__name__)
 
 
 #: ``agentprobe.fault.kind`` for each scenario action.
-_FAULT_KINDS = {"raise": "error", "return": "return", "delay": "delay", "change": "change"}
+_FAULT_KINDS = {
+    "raise": "error",
+    "return": "return",
+    "delay": "delay",
+    "change": "change",
+    "stale": "stale",
+}
+
+#: Why ``stale()`` let a call through, by its ``same_args``: it waits for the next one.
+_NOTHING_EARLIER = {
+    False: "no earlier call had returned",
+    True: "no earlier call with equal arguments had returned",
+}
 
 
 def _fault_attributes(action: _Action) -> dict[str, Any]:
@@ -129,6 +145,12 @@ def _fault_attributes(action: _Action) -> dict[str, Any]:
         attributes["agentprobe.scenario.id"] = action.rule_id
         attributes["agentprobe.fault.injection"] = action.injection
     return attributes
+
+
+def _paired(result: Any, adapt: Callable[[Any], Any] | None) -> bool:
+    """Whether a LangChain tool returned ``(content, artifact)``: the model sees the
+    content only."""
+    return adapt is not None and isinstance(result, tuple) and len(result) == 2
 
 
 @contextlib.contextmanager
@@ -153,7 +175,7 @@ def _tool_span(name: str, action: _Action | None) -> Iterator[Any]:
     }
     # Whether a data fault changes anything is known once the tool has returned: the
     # probe sets its attributes then.
-    if action is not None and action.kind != "change":
+    if action is not None and action.kind not in ("change", "stale"):
         attributes.update(_fault_attributes(action))
     with _tracer.start_as_current_span(
         f"probe.tool.{name}",
@@ -203,8 +225,9 @@ class ToolScenarios:
     returned: a dict, a list, or a string that holds JSON. *path* names a field, or a
     nested one with dots (``"user.name"``). A call counts as injected only if its
     output changed. One that could not be changed (the field is missing, say) still
-    uses up its turn, and the report says why. They are experimental: they may change
-    in any release.
+    uses up its turn, and the report says why. :meth:`stale` gives the agent what the
+    tool returned in an earlier call. They are experimental: they may change in any
+    release.
     """
 
     def __init__(self, probe: Probe, tool: str) -> None:
@@ -351,6 +374,31 @@ class ToolScenarios:
         what = f"cut {'the output' if path is None else repr(path)} to {to} item{'s' * (to != 1)}"
         return self._changes(what, parts, _truncate(path, to), times, required)
 
+    def stale(
+        self, *, same_args: bool = False, times: int | None = 1, required: bool = True
+    ) -> ToolScenarios:
+        """Experimental: run the real tool, and return what it returned in the latest
+        earlier call of this test, from before any change. With ``same_args=True``, in the
+        latest earlier call with equal arguments.
+
+        A call with nothing earlier to return goes to the real tool and uses up no turn:
+        ``stale()`` alone acts on the second call. If the earlier output is equal to the
+        new one, nothing is injected. Outputs are kept from this declaration on, so
+        declare it before the first call."""
+        count = _count("times", times, allow_none=True)
+        label = "every call" if count is None else _first_calls(count)
+        alike = " of equal arguments" if same_args else ""
+        self._probe._add_rule(
+            self._tool,
+            f"{self._tool}: give an earlier output{alike} for {label} after it",
+            required,
+            count,
+            lambda i: _Action("stale") if count is None or i <= count else None,
+            consumes_every_call=count is None,
+            same_args=bool(same_args),
+        )
+        return self
+
     def with_probability(
         self, p: float, *, with_: Any = "timeout", seed: int | None = None, required: bool = True
     ) -> ToolScenarios:
@@ -418,6 +466,8 @@ class Probe:
         self._calls: list[CallRecord] = []
         self._late_calls: list[CallRecord] = []
         self._per_tool: dict[str, int] = {}
+        #: {tool: {arguments (or None): output}} for the tools with ``stale()``, latest last.
+        self._outputs: dict[str, dict[Any, _Output]] = {}
         self._signatures: dict[str, inspect.Signature | None] = {}
         self._known_tools: list[str] = []
         #: For each name given out by ``wrap()``: the tool wrapped under it, so a second,
@@ -497,6 +547,7 @@ class Probe:
         decide: Callable[[int], _Action | None],
         *,
         consumes_every_call: bool,
+        same_args: bool | None = None,
     ) -> None:
         with self._lock:
             if self._closed:
@@ -519,6 +570,7 @@ class Probe:
                     planned,
                     decide,
                     consumes_every_call,
+                    same_args=same_args,
                 )
             )
 
@@ -892,11 +944,20 @@ class Probe:
             for rule in self._rules:
                 if rule.tool != name:
                     continue
+                earlier: _Output | None = None
+                if rule.same_args is not None and not rule.spent:
+                    earlier = self._earlier_output(rule, sig, exact_args, exact_kwargs)
+                    if earlier is None:
+                        rule.unchanged[_NOTHING_EARLIER[rule.same_args]] = None
+                        break  # the real tool: the rule waits, and so do the ones after it
+                    rule.unchanged.pop(_NOTHING_EARLIER[rule.same_args], None)
                 rule.offered += 1
                 if (a := rule.decide(rule.offered)) is not None:
                     action = a
                     a.rule_id = rule.rule_id
-                    if a.kind != "change":  # counted once the tool has returned (_changed)
+                    if earlier is not None:
+                        a.change = _replay(earlier)
+                    if a.change is None:  # a data fault counts once the tool returned (_changed)
                         rule_hit = rule
                         rule.injected += 1
                         a.injection = rule.injected
@@ -922,6 +983,34 @@ class Probe:
             self._calls.append(rec)
             return rec, action
 
+    def _earlier_output(
+        self,
+        rule: _Rule,
+        sig: inspect.Signature | None,
+        args: tuple[Any, ...],
+        kwargs: dict[str, Any],
+    ) -> _Output | None:
+        outputs = self._outputs.get(rule.tool, {})
+        if rule.same_args:
+            key = _arguments_key(sig, args, kwargs)
+            return None if key is None else outputs.get(key)
+        return next(reversed(outputs.values()), None)
+
+    def _remember(self, rec: CallRecord, result: Any, adapt: Callable[[Any], Any] | None) -> None:
+        """Keep what the tool returned for a ``stale()`` scenario, if it has one."""
+        with self._lock:
+            modes = {r.same_args for r in self._rules if r.tool == rec.tool} - {None}
+            if not modes or not self._active:
+                return
+        output = _keep(result[0] if _paired(result, adapt) else result)
+        key = None  # one output is enough, unless arguments count
+        if True in modes:
+            key = _arguments_key(rec.signature, rec.exact_args, rec.exact_kwargs)
+        with self._lock:
+            outputs = self._outputs.setdefault(rec.tool, {})
+            outputs.pop(key, None)  # again at the end: the latest is last
+            outputs[key] = output
+
     def _changed(
         self,
         rec: CallRecord,
@@ -933,8 +1022,7 @@ class Probe:
         """What the agent gets when a data fault is due for this call: the tool's output
         with the change. It counts as injected only here, and only if the output changed."""
         assert action.change is not None and action.rule_id is not None
-        # ``(content, artifact)``: the model sees the content only.
-        paired = adapt is not None and isinstance(result, tuple) and len(result) == 2
+        paired = _paired(result, adapt)
         changed, reason = result, None
         try:
             changed = action.change(result[0] if paired else result)
@@ -971,7 +1059,7 @@ class Probe:
         action: _Action | None = None,
     ) -> None:
         with self._lock:
-            if exc is not None and action is not None and action.kind == "change":
+            if exc is not None and action is not None and action.change is not None:
                 assert action.rule_id is not None
                 reason = f"the tool itself raised {type(exc).__name__}"
                 self._rules[action.rule_id - 1].unchanged[reason] = None
@@ -1020,7 +1108,8 @@ class Probe:
                     if action is not None and action.kind == "delay":
                         time.sleep(action.seconds)
                     result = fn(*args, **kwargs)
-                    if action is not None and action.kind == "change":
+                    self._remember(rec, result, adapt)
+                    if action is not None and action.change is not None:
                         result = self._changed(rec, action, result, adapt, span)
         except BaseException as exc:
             self._complete(rec, exc=exc, started=started, action=action)
@@ -1059,7 +1148,8 @@ class Probe:
                     if action is not None and action.kind == "delay":
                         await asyncio.sleep(action.seconds)
                     result = await fn(*args, **kwargs)
-                    if action is not None and action.kind == "change":
+                    self._remember(rec, result, adapt)
+                    if action is not None and action.change is not None:
                         result = self._changed(rec, action, result, adapt, span)
         except BaseException as exc:
             self._complete(rec, exc=exc, started=started, action=action)

@@ -1,12 +1,16 @@
-"""Data faults: one change to what the real tool returned, made on a copy."""
+"""Data faults: one change to what the real tool returned, made on a copy, or an earlier
+output in its place."""
 
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
+from agentprobe._probe.checks import _normalize_call
 from agentprobe.errors import ProbeError
 
 #: Changes the field *key* of *holder* (a copy of the dict that has it), in place.
@@ -133,3 +137,53 @@ def _truncate(path: str | None, to: int) -> _Edit:
         holder[key] = value[:to]
 
     return edit
+
+
+@dataclass
+class _Output:
+    """What a tool returned in one call, kept for ``stale()``."""
+
+    value: Any = None  # a copy of our own, never handed out itself
+    problem: str | None = None  # why it can't stand in for a later output
+
+
+def _keep(value: Any) -> _Output:
+    try:
+        copied = copy.deepcopy(value)
+    except Exception as exc:  # noqa: BLE001 - a lock, a client, an odd class
+        return _Output(problem=f"the earlier output can't be copied ({type(exc).__name__})")
+    try:
+        comparable = bool(copied == value)
+    except Exception:  # noqa: BLE001 - e.g. a NumPy array has no single answer
+        comparable = False
+    if not comparable:
+        # Such as a class without ``__eq__``: each of its outputs would count as another one.
+        return _Output(problem="the earlier output can't be compared: a copy isn't equal to it")
+    return _Output(copied)
+
+
+def _replay(earlier: _Output) -> Callable[[Any], Any]:
+    """A function that gives a copy of *earlier* in place of a tool's output."""
+
+    def change(output: Any) -> Any:
+        if earlier.problem is not None:
+            raise _Unchanged(earlier.problem)
+        if earlier.value == output:
+            raise _Unchanged("no effect: the earlier output is equal to this one")
+        return copy.deepcopy(earlier.value)
+
+    return change
+
+
+def _arguments_key(
+    sig: inspect.Signature | None, args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> Any:
+    """Equal for two calls with equal arguments, ``f("42")`` and ``f(id="42")`` too. ``None``
+    when that can't be told."""
+    positional, named = _normalize_call(sig, args, kwargs) or (args, kwargs)
+    key = (positional, frozenset(named.items()))
+    try:
+        hash(key)
+    except TypeError:
+        return None
+    return key

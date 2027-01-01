@@ -1,5 +1,5 @@
 ---
-description: Reference for AgentProbe Toolkit fault scenarios - fail_first, fail_times, always_fail, returns, slow, with_probability, drops, renames, retypes, nulls, truncates - and the built-in faults.
+description: Reference for AgentProbe Toolkit fault scenarios - fail_first, fail_times, always_fail, returns, slow, with_probability, drops, renames, retypes, nulls, truncates, stale - and the built-in faults.
 ---
 
 # Scenarios
@@ -32,6 +32,7 @@ These run the real tool and change one thing in its output. They are **experimen
 | `retypes(path, *, to, times=1)` | The field as the type `to`, for example `to=str` |
 | `nulls(path, *, times=1)` | `None` (`null` in JSON) in the field |
 | `truncates(path=None, *, to, times=1)` | The first `to` items of the list |
+| `stale(*, same_args=False, times=1)` | What the tool returned in an earlier call, [once there is one](../guides/wrong-data.md#repeat-an-earlier-result) |
 
 Every method also takes `required=True`. A required scenario must be **exercised** or the gate fails the test; pass `required=False` for a scenario that may legitimately not fire.
 

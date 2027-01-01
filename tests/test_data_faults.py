@@ -1,4 +1,5 @@
-"""Data faults (#76): the real tool runs, and one thing in a copy of its output changes.
+"""Data faults (#76, #75): the real tool runs, and one thing in a copy of its output
+changes, or the agent gets what the tool returned in an earlier call.
 A fault counts only when the output changed, and the report says why when it didn't."""
 
 from __future__ import annotations
@@ -440,3 +441,216 @@ def test_a_fault_that_could_never_work_is_refused_when_declared(configure):
         with pytest.raises(ProbeError):
             configure(p.on("get_order"))
         assert p.scenarios() == []
+
+
+def _prices(configure, outputs, orders=None, **options):
+    """Call a tool once for each of *outputs*; what the agent got, and the result."""
+    got, left = [], iter(outputs)
+    with probe(enforce=False, **options) as p:
+        tool = p.wrap({"get_price": lambda sku="a": next(left)})["get_price"]
+        configure(p.on("get_price"))
+
+        def agent(_):
+            for args, kwargs in orders or [((), {})] * len(outputs):
+                got.append(tool(*args, **kwargs))
+            return "done"
+
+        result = p.run(agent, "q")
+    return got, result
+
+
+def test_stale_repeats_the_latest_output_and_waits_for_one():
+    got, result = _prices(lambda s: s.stale(), [1, 2, 3])
+    assert got == [1, 1, 3]
+    (scenario,) = result.scenarios
+    assert (scenario.status, scenario.injected, scenario.planned) == ("exercised", 1, 1)
+    assert scenario.not_injected == []  # the first call only had to come before
+    assert [c.injected for c in result.calls] == [False, True, False]
+    assert (result.calls[1].value, result.calls[1].original_value) == ("1", "2")
+    assert "get_price returned an earlier result (injected)" in result.narrative()
+
+
+def test_stale_repeats_what_the_tool_returned_never_an_injected_value():
+    got, _ = _prices(lambda s: s.stale(times=None), [1, 2, 3, 4])
+    assert got == [1, 1, 2, 3]
+    got, result = _prices(lambda s: s.drops("price").stale(), [{"price": 1}, {"price": 2}])
+    assert got == [{}, {"price": 1}]
+    assert [s.status for s in result.scenarios] == ["exercised", "exercised"]
+    got, result = _prices(lambda s: s.returns(0).stale(), [1, 2])
+    assert got == [0, 1] and result.scenarios[1].status == "not_exercised"
+
+
+def test_rules_after_stale_wait_for_it():
+    got, _ = _prices(lambda s: s.stale().returns(0), [1, 2, 3], [((), {})] * 4)
+    assert got == [1, 1, 0, 3]
+    with pytest.raises(ProbeError, match="can never run"):
+        _prices(lambda s: s.stale(times=None).returns(0), [1])
+
+
+def test_same_args_takes_the_latest_call_with_equal_arguments():
+    orders = [(("a",), {}), (("b",), {}), ((), {"sku": "a"}), (("c",), {}), (("b",), {})]
+    got, result = _prices(
+        lambda s: s.stale(same_args=True, times=2), ["a1", "b1", "a2", "c1", "b2"], orders
+    )
+    assert got == ["a1", "b1", "a1", "c1", "b1"]
+    assert result.scenarios[0].status == "exercised"
+    got, result = _prices(lambda s: s.stale(same_args=True), ["a1", "b1"], orders[:2])
+    assert got == ["a1", "b1"]
+    assert result.scenarios[0].not_injected == ["no earlier call with equal arguments had returned"]
+    assert "equal arguments had returned" in result.gate().failures[0]
+
+
+def test_arguments_that_cannot_be_compared_are_never_equal():
+    thing = object()
+    got, result = _prices(lambda s: s.stale(same_args=True), [1, 2], [((thing,), {})] * 2)
+    assert got == [1, 2] and result.scenarios[0].status == "not_exercised"
+
+
+class _Plain:
+    """Without ``__eq__``: two equal-looking outputs can't be told apart from two others."""
+
+
+class _Locked:
+    def __deepcopy__(self, memo):
+        raise RuntimeError("private text")
+
+
+@pytest.mark.parametrize(
+    "outputs, reason",
+    [
+        ([1], "no earlier call had returned"),
+        ([{"price": 1}, {"price": 1}], "no effect: the earlier output is equal to this one"),
+        ([_Plain(), _Plain()], "can't be compared"),
+        ([_Locked(), 1], "can't be copied (RuntimeError)"),
+    ],
+)
+def test_when_nothing_is_stale_the_agent_gets_the_new_output_and_the_gate_says_why(outputs, reason):
+    got, result = _prices(lambda s: s.stale(), outputs)
+    assert all(a is b for a, b in zip(got, outputs))
+    (scenario,) = result.scenarios
+    assert (scenario.status, scenario.injected) == ("not_exercised", 0)
+    assert len(scenario.not_injected) == 1 and reason in scenario.not_injected[0]
+    assert reason in result.gate().failures[0]
+
+
+def test_the_earlier_output_is_a_copy_from_when_the_tool_returned_it():
+    cache = {"price": 1, "tags": []}
+    got = []
+    with probe() as p:
+        tool = p.wrap({"get_price": lambda: cache})["get_price"]
+        p.on("get_price").stale(times=2)
+
+        def agent(_):
+            for price in (1, 2, 3):
+                cache["price"] = price
+                got.append(tool())
+            got[1]["tags"].append("the agent's own")
+            got.append(tool())
+            return "done"
+
+        p.run(agent, "q")
+    assert got[0] is cache and [g["price"] for g in got[1:]] == [1, 2, 3]
+    assert got[2]["tags"] == cache["tags"] == []
+
+
+def test_a_call_that_raised_leaves_nothing_to_repeat():
+    outputs = iter([1, KeyError("gone"), 3])
+
+    def get_price():
+        value = next(outputs)
+        if isinstance(value, Exception):
+            raise value
+        return value
+
+    got = []
+    with probe(enforce=False) as p:
+        tool = p.wrap(get_price)
+        p.on("get_price").stale(times=2)
+
+        def agent(_):
+            got.append(tool())
+            with pytest.raises(KeyError):
+                tool()
+            got.append(tool())
+            return "done"
+
+        result = p.run(agent, "q")
+    assert got == [1, 1]
+    assert result.scenarios[0].injected == 1
+    assert result.scenarios[0].not_injected == ["the tool itself raised KeyError"]
+
+
+def test_stale_goes_on_through_the_runs_of_a_test_and_not_into_the_next():
+    outputs = iter([1, 2, 3])
+    for expected in ([1, 1], [3]):
+        got = []
+        with probe(enforce=False) as p:
+            tool = p.wrap({"get_price": lambda: next(outputs)})["get_price"]
+            p.on("get_price").stale()
+            for _ in expected:
+                p.run(lambda _: got.append(tool()) or "done", "q")
+        assert got == expected
+
+
+def test_outputs_are_kept_only_for_a_tool_with_stale():
+    got, _ = _call(lambda s: s.nulls("status"), _Locked())  # never copied
+    assert isinstance(got[0], _Locked)
+    with probe(enforce=False) as p:
+        tool = p.wrap({"get_price": lambda sku: sku})["get_price"]
+        p.on("get_price").stale(times=None)
+        p.run(lambda _: [tool(i) for i in range(50)] and "done", "q")
+        assert len(p._outputs["get_price"]) == 1  # the latest is enough
+
+
+def test_an_async_tool_can_be_stale():
+    async def main():
+        outputs, got = iter([1, 2]), []
+
+        async def get_price():
+            return next(outputs)
+
+        with probe() as p:
+            tool = p.wrap(get_price)
+            p.on("get_price").stale()
+
+            async def agent(_):
+                got.extend([await tool(), await tool()])
+                return "done"
+
+            await p.arun(agent, "q")
+        return got
+
+    assert asyncio.run(main()) == [1, 1]
+
+
+def test_a_langchain_tool_gets_earlier_content_and_keeps_its_artifact():
+    pytest.importorskip("langchain_core")
+    from langchain_core.tools import tool as as_tool
+
+    outputs = iter([({"price": 1}, "first"), ({"price": 2}, "second")])
+
+    @as_tool(response_format="content_and_artifact")
+    def get_price(sku: str):
+        """Look up a price."""
+        return next(outputs)
+
+    messages = []
+    with probe() as p:
+        wrapped = p.wrap(get_price)
+        p.on("get_price").stale(same_args=True)
+
+        def agent(_):
+            for n in "12":
+                request = {"name": "get_price", "args": {"sku": "a"}, "id": n, "type": "tool_call"}
+                messages.append(wrapped.invoke(request))
+            return "done"
+
+        p.run(agent, "q")
+    assert [json.loads(m.content) for m in messages] == [{"price": 1}] * 2
+    assert [m.artifact for m in messages] == ["first", "second"]
+
+
+def test_a_secret_in_an_earlier_output_stays_out_of_the_report():
+    _, result = _prices(lambda s: s.stale(), [{"password": "old-horse"}, {"password": "new-horse"}])
+    assert result.scenarios[0].status == "exercised"
+    assert "horse" not in json.dumps(result.to_dict()) + result.summary()
