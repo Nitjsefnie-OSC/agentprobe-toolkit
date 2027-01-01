@@ -3472,7 +3472,7 @@ def _why_not_empty(output: Any) -> tuple[str, str] | None:
     stream may have items AgentProbe can't read, and the last message may hold a tool call
     or content such as an image."""
     if isinstance(output, StreamedOutput):
-        if output.unparsed and not output._answered:
+        if output.unparsed and (output._unread_since or not output._answered):
             # Not their names: a dict's has its keys, which redact_keys may hide.
             return (
                 "unassessed",
@@ -3481,7 +3481,10 @@ def _why_not_empty(output: Any) -> tuple[str, str] | None:
             )
         other = output._other
     else:
-        other = other_content(_last_message(output))
+        message = _last_message(output)
+        if message is None:
+            return "unassessed", "the last message is None"
+        other = other_content(message)
     if other is None:
         return None
     status = "unassessed" if other == UNREAD_TEXT else "fail"

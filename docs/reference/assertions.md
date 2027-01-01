@@ -40,7 +40,7 @@ def test_an_empty_reply_stays_empty(probe):
     result.assert_answer_empty()  # not the tool's raw JSON; the caller shows "No answer found"
 ```
 
-A last message with no text but a tool call, a refusal, audio or an image in it is not an empty answer, and fails, streamed or not. Text chunks your agent streamed before an empty last message are part of the answer, so that fails too. If the text of the last message has a form AgentProbe Toolkit can't read, or a stream gave no text and its last message can't be read, or it had items AgentProbe Toolkit can't read and never stated its answer whole, the check is **unassessed**. Don't use it where your user should get a message: an agent that swallows an error and returns `""` passes it.
+A last message with no text but a tool call, a refusal, audio or an image in it is not an empty answer, and fails, streamed or not. Text chunks your agent streamed before an empty last message are part of the answer, so that fails too. If the text of the last message has a form AgentProbe Toolkit can't read, or a stream gave no text and an item that AgentProbe Toolkit can't read came after the last message it could read, the check is **unassessed**. Don't use it where your user should get a message: an agent that swallows an error and returns `""` passes it.
 
 ## Scripted-model assertions
 

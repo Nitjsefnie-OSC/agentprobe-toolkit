@@ -107,6 +107,7 @@ EMPTY = {"role": "assistant", "content": ""}
 CALLS = {**EMPTY, "tool_calls": [{"id": "1", "name": "x", "args": {}}]}
 RESULT = {"role": "tool", "content": "found"}
 CALL_CHUNK = {"index": 0, "id": "1", "name": "x", "args": "{}", "type": "tool_call_chunk"}
+USAGE = {"input_tokens": 1, "output_tokens": 0, "total_tokens": 1}
 
 
 class NoTruthValue:
@@ -340,6 +341,14 @@ class TestEmpty:
             ),
             (
                 [
+                    AIMessageChunk("", id="a", tool_call_chunks=[CALL_CHUNK]),
+                    AIMessageChunk("", id="a", chunk_position="last"),
+                    AIMessageChunk("", usage_metadata=USAGE),
+                ],
+                "a tool call",
+            ),
+            (
+                [
                     AIMessageChunk("", id="msg_1", tool_call_chunks=[CALL_CHUNK]),
                     AIMessageChunk("", id="lc_run--1"),
                 ],
@@ -385,6 +394,11 @@ class TestEmpty:
                 openai_chunk(content="", id="2"),
             ],
             [AIMessageChunk([{"type": "reasoning"}]), AIMessageChunk("")],
+            # A whole message in one chunk, which has its usage too.
+            [
+                AIMessageChunk("", tool_call_chunks=[CALL_CHUNK], chunk_position="last"),
+                AIMessageChunk("", usage_metadata=USAGE, response_metadata={"done_reason": "stop"}),
+            ],
         ],
     )
     def test_a_stream_whose_last_message_is_empty_passes(self, items):
@@ -404,6 +418,12 @@ class TestEmpty:
             {"choices": ["hello"]},
             {"choices": "hello"},
             SimpleNamespace(choices=[SimpleNamespace(delta="hello", finish_reason="stop")]),
+            object(),
+            {"event": "final", "value": "hello"},
+            {"answer": "hello"},
+            ("hello", 5),
+            b"\xff",
+            b"\xc3",
         ],
     )
     def test_a_stream_whose_last_state_is_unreadable_is_unassessed(self, unread):
@@ -415,7 +435,22 @@ class TestEmpty:
         streamed(unread, final).assert_answer_empty()
         streamed(final, unread, AIMessage("")).assert_answer_empty()
         # A graph's own events, and what a node saves, are no answer.
-        streamed(final, ("custom", 5), {"save": {"saved": True}}).assert_answer_empty()
+        events = ("custom", 5), (("sub",), "debug", {}), {"save": {"saved": True}}
+        streamed(final, *events, ("updates", {"save": {"saved": True}})).assert_answer_empty()
+
+    def test_an_unreadable_server_sent_event_after_the_last_state_is_unassessed(self):
+        final, saved = {"messages": [EMPTY]}, {"save": {"saved": True}}
+        for last, status in ((5, "unassessed"), ({"answer": "hi"}, "unassessed"), (saved, "pass")):
+            r = streamed(*(f"data: {json.dumps(event)}\n\n" for event in (final, last)))
+            r.assert_answer_empty(required=False)
+            assert r.assertions[-1].status == status
+
+    def test_none_in_place_of_the_last_message_is_unassessed(self):
+        for output in ({"messages": [None]}, {"output": {"messages": ["hi", None]}}):
+            r = _result(output)
+            with pytest.raises(AssertionError, match="last message is None"):
+                r.assert_answer_empty()
+            assert r.assertions[-1].status == "unassessed"
 
     def test_no_final_answer_is_unassessed(self):
         async def hangs():
