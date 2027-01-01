@@ -56,6 +56,7 @@ from fractions import Fraction
 from typing import Any, NoReturn, ParamSpec
 
 from agentprobe import _reply
+from agentprobe._intercept import KEPT, OWN_NAME
 from agentprobe._mcp import McpFaults, mcp_faults, mcp_result
 from agentprobe._messages import Message, kind as message_kind
 from agentprobe._redaction import Redactor
@@ -2061,10 +2062,10 @@ class _Run:
     refused: list[str] = field(default_factory=list)
     #: LangChain tools that refused a call's arguments before any tool code ran, with why.
     rejected: dict[str, str] = field(default_factory=dict)
-    #: Tools the app called through a stub it kept from an earlier run: refused.
-    kept: set[str] = field(default_factory=set)
+    #: Tools the app called past this run's stub, and how: refused.
+    kept: dict[str, str] = field(default_factory=dict)
     #: The same, in the follow-up only: the first turn is judged as usual.
-    followup_kept: set[str] = field(default_factory=set)
+    followup_kept: dict[str, str] = field(default_factory=dict)
     #: The app read a finished model stream in a loop that had to be stopped.
     looped_stream: bool = False
     #: The declared error message a tool was made to return, word for word: a call's own
@@ -2156,7 +2157,7 @@ def _stub_one(
         if scope is None or current is scope:
             return True
         if current is not None and current.tools == "stub":
-            current.kept.add(tool_name)
+            current.kept[tool_name] = KEPT
             raise KeptStandInError(
                 f"refused a call to tool {tool_name!r}: the app kept the sweep's stand-in from "
                 "an earlier run and called that. The real tool didn't run."
@@ -2426,6 +2427,7 @@ class _Runner:
             covered_tool_names,
             current_scope,
         )
+        from agentprobe._own_name import refuse_real_calls
         from agentprobe.probe import Probe
 
         sid = f"agentprobe-sweep-{uuid.uuid4().hex[:8]}"
@@ -2457,6 +2459,7 @@ class _Runner:
                         for module, attr in self.tools_from
                         for name, fn in _registry_items(_original(module, attr))
                     }
+                    refuse_real_calls(policy.registry.items())
                     run = self._turns(p, policy, extra, rules, scope)
                     run.covered = (covered_tool_names() | self.registry) - set(self.elsewhere)
                     run.code = code_tool_names() | set(self.registry)
@@ -2464,7 +2467,9 @@ class _Runner:
                     run.refused = list(scope.refused) if scope is not None else []
                     run.rejected = dict(scope.rejected) if scope is not None else {}
                     if scope is not None:
-                        run.followup_kept = scope.kept - run.kept
+                        run.followup_kept = {
+                            tool: how for tool, how in scope.kept.items() if tool not in run.kept
+                        }
                     run.looped_stream = scope is not None and scope.looped_stream
                     return run
                 finally:
@@ -2485,7 +2490,7 @@ class _Runner:
         after a run that didn't finish: the probe is closed and the run is still going."""
         if rules is not None:
             rules(p)
-        kept: set[str] = set()
+        kept: dict[str, str] = {}
         if _runs_async(self.agent):
             from agentprobe.probe import _finite_number
 
@@ -2501,7 +2506,7 @@ class _Runner:
             async def turns() -> tuple[Any, Any]:
                 nonlocal followup_start
                 first = await p.arun(call, self.question, timeout=budget, cancel_grace=grace)
-                kept.update(scope.kept if scope is not None else ())
+                kept.update(scope.kept if scope is not None else {})
                 _reply.keep(first)
                 policy.new_turn()
                 second = None
@@ -2532,7 +2537,7 @@ class _Runner:
             return self.agent(question, **extra)
 
         first = p.run(call_sync, self.question, timeout=self.timeout)
-        kept.update(scope.kept if scope is not None else ())
+        kept.update(scope.kept if scope is not None else {})
         _reply.keep(first)
         policy.new_turn()
         second = None
@@ -2633,10 +2638,22 @@ def _unlinked_detail(tool: str, fn: Any, schema: Any = None) -> str:
     )
 
 
-def _kept_detail(tools: set[str]) -> str:
-    return (
-        f"the app called {_and(sorted(tools))} through a stand-in it kept from an earlier run, "
+_KEPT_NOTES = {
+    KEPT: "the app kept a copy of its tools from an earlier run and called {tools} there. The "
+    "sweep refused those calls, so the scenarios that need them weren't tested. Name the lookup "
+    "the app uses in tools_from=",
+    OWN_NAME: "the app called the function of {tools} directly, past the lookup that tools_from= "
+    "names. The sweep refused those calls, so the scenarios that need them weren't tested. Name "
+    "the place the app calls it from too, such as tools_from=['my_app.agent:charge'], or call it "
+    "through the lookup",
+}
+
+
+def _kept_detail(tools: Mapping[str, str]) -> str:
+    return " and ".join(
+        f"the app called {_and(sorted(t for t in tools if tools[t] == how))} {how}, "
         "which the sweep refused"
+        for how in sorted(set(tools.values()))
     )
 
 
@@ -3726,15 +3743,12 @@ def sweep(
             running = True
             stopped = None
         else:
-            if kept := run.kept | run.followup_kept:
-                note = (
-                    f"the app kept a copy of its tools from an earlier run and called "
-                    f"{_and(sorted(kept))} there. The sweep refused those calls, so the "
-                    "scenarios that need them weren't tested. Name the lookup the app uses in "
-                    "tools_from="
-                )
-                if note not in report.notes:
-                    report.notes.append(note)
+            past = run.kept | run.followup_kept
+            for how, note in _KEPT_NOTES.items():
+                if tools := sorted(tool for tool in past if past[tool] == how):
+                    note = note.format(tools=_and(tools))
+                    if note not in report.notes:
+                        report.notes.append(note)
             followup_hung = late(run.followup)
             if not late(run.first) and not followup_hung:
                 run.shape, run.plain = shape, plain
@@ -3768,7 +3782,18 @@ def sweep(
         return report
     from agentprobe._intercept import SERVED
 
+    def refused_baseline() -> SweepReport:
+        """The sweep's own refusal ended the first run: no evidence about the app."""
+        report.results.append(
+            _result(
+                "no faults (plain reply)", discovery, kind="baseline", status="untested", detail=""
+            )
+        )
+        return report
+
     if discovery.policy.requests == 0:
+        if discovery.kept:
+            return refused_baseline()
         result = _REDACTOR.text(_exc(discovery.first) or repr(discovery.first._shown_answer()))
         if discovery.refused:
             raise ProbeError(
@@ -3913,6 +3938,8 @@ def sweep(
             f"none of the requested tools were found; the model was offered: {_and(list(schemas))}"
         )
     base_exc = _exc(discovery.first)
+    if discovery.kept and (base_exc or _empty_answer(discovery.first)):
+        return refused_baseline()
     if base_exc:
         report.results.append(
             ScenarioResult(
@@ -4399,7 +4426,7 @@ def _tool_scenarios(
             unusable.add(tool)
             continue
         if tool in base.kept and _calls_to(base, tool) == 0:
-            detail = f"{_kept_detail({tool})}, so its faults weren't tested"
+            detail = f"{_kept_detail({tool: base.kept[tool]})}, so its faults weren't tested"
             if "normal_call" in wanted:
                 report.results.append(
                     _result(
