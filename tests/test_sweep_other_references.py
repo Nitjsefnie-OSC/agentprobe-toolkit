@@ -6,6 +6,7 @@ that isn't the place the app uses, its real function would run.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import functools
 import sys
@@ -540,6 +541,11 @@ class Retry:
     def __call__(self, *args, **kwargs):
         return self.__wrapped__(*args, **kwargs)
 
+class Static:
+    @staticmethod
+    def __call__(order: str) -> str:
+        RUNS.append(order)
+
 class Shop:
     def charge(self, order: str) -> str:
         RUNS.append(order)
@@ -576,11 +582,15 @@ other = Shop()
         ("logged(charge)", "TOOL(**args)"),
         ("wrapped(charge)", "charge(**args)"),
         ("functools.lru_cache(charge)", "TOOL(**args)"),
+        # Its first argument is another function of the same kind.
+        ("functools.lru_cache(acharge)", "asyncio.run(TOOL(functools.lru_cache(stream)))"),
         ("shop.charge", "shop.charge(**args)"),
         ("Shop.charge_class", "shop.charge_class(**args)"),
         ("shop.charge_traced", "shop.charge_traced(**args)"),
         ("Retry(charge)", "charge(**args)"),
         ("shop", "shop(**args)"),
+        ("Static()", "TOOL(**args)"),
+        ("Static()", "TOOL(*args.values())"),
         ("acharge", "asyncio.run(acharge(**args))"),
         ("stream", "list(stream(**args))"),
         ("make('a')", "TOOL(**args)"),
@@ -651,6 +661,68 @@ def test_a_first_run_that_ends_at_a_refusal_is_not_tested(app: Any, first: str, 
     (row,) = report.results
     assert (row.kind, row.status) == ("baseline", "untested") and "charge directly" in row.detail
     assert not report.complete and any("tools_from=" in note for note in report.notes)
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="no sys.monitoring")
+@pytest.mark.parametrize("kind", ["sync", "async", "async that blocks its loop"])
+@pytest.mark.parametrize("session", ["", "session_id"])
+def test_a_retry_of_a_refused_call_past_the_deadline_is_not_tested(
+    app: Any, kind: str, session: str
+) -> None:
+    """The refusal made the app wait, in its first turn or in the follow-up."""
+    asked: list[str] = []
+    swept = threading.Event()
+
+    def refused(question: str) -> bool:
+        ProviderModel().invoke([HumanMessage(question)])
+        asked.append(question)
+        if session and len(asked) == 1:
+            return False
+        with contextlib.suppress(Exception):
+            app.charge("42")
+        return True
+
+    def agent(question: str, session_id: str = "") -> str:
+        if refused(question):
+            swept.wait(30)
+        return "ok"
+
+    async def waits(question: str, session_id: str = "") -> str:
+        if kind != "async":
+            return agent(question)
+        if refused(question):
+            await asyncio.sleep(30)
+        return "ok"
+
+    try:
+        report = sweep(
+            agent if kind == "sync" else waits,
+            "Charge order 42",
+            tools_from=["shop_tools:TOOLS"],
+            session=session,
+            timeout=0.5,
+        )
+    finally:
+        swept.set()
+    assert app.RUNS == []
+    (row,) = report.results
+    assert (row.kind, row.status, row.causes) == ("hang", "untested", []), report.table()
+    assert "called charge directly" in row.detail and "0.5 s" in row.detail
+    assert not report.complete and any("tools_from=" in note for note in report.notes)
+
+
+@needs_monitoring
+@pytest.mark.parametrize("called", ["first", "second"])
+def test_each_of_two_registries_with_one_name_is_watched(app: Any, called: str) -> None:
+    exec(
+        "def first(order: str) -> str:\n    RUNS.append(order)\n"
+        "def second(order: str) -> str:\n    RUNS.append(order)\n"
+        "TOOLS, MORE = {'charge': first}, {'charge': second}",
+        vars(app),
+    )
+    agent = _by_name(lambda **args: getattr(app, called)(**args), Exception)
+    spec = ["shop_tools:TOOLS", "shop_tools:MORE"]
+    _assert_refused(sweep(agent, "Charge order 42", tools_from=spec), app)
 
 
 def test_naming_the_place_of_a_direct_call_tests_the_tool(app: Any) -> None:

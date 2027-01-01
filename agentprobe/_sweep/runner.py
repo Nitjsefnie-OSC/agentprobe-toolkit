@@ -328,9 +328,10 @@ def _registry_names(obj: Any) -> set[str]:
 class _LoopTimeout(Exception):
     """The agent blocked its event loop or its shutdown past the turn deadline."""
 
-    def __init__(self, followup: bool) -> None:
+    def __init__(self, followup: bool, kept: dict[str, str]) -> None:
         super().__init__()
         self.followup = followup
+        self.kept = kept  # as in _Run, from both turns
 
 
 class _Runner:
@@ -434,12 +435,13 @@ class _Runner:
                             _install(record, key, own, stubs[name])
                             installed.append((record, key))
                     self.stand_ins = list(stubs.items())
-                    policy.registry = {
-                        name: fn
+                    functions = [
+                        item
                         for module, attr in self.tools_from
-                        for name, fn in _registry_items(_original(module, attr))
-                    }
-                    refuse_real_calls(policy.registry.items())
+                        for item in _registry_items(_original(module, attr))
+                    ]
+                    policy.registry = dict(functions)
+                    refuse_real_calls(functions)  # two registries can share a name
                     run = self._turns(p, policy, extra, rules, scope)
                     run.covered = (covered_tool_names() | self.registry) - set(self.elsewhere)
                     run.code = code_tool_names() | set(self.registry)
@@ -509,7 +511,9 @@ class _Runner:
                 remaining = followup_start + limit - time.monotonic()
                 concurrent.futures.wait([worker], timeout=max(0.0, remaining))
             if not worker.done():
-                raise _LoopTimeout(followup_start is not None)
+                raise _LoopTimeout(
+                    followup_start is not None, dict(scope.kept) if scope is not None else {}
+                )
             first, second = worker.result()
             return _Run(policy, first, second, question=self.question, kept=kept)
 
