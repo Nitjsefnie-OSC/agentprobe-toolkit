@@ -78,11 +78,15 @@ class StreamedOutput:
     _message_id: Any = field(default=None, repr=False)
     #: The newest message or ``output`` was one AgentProbe can't read.
     _unread: bool = field(default=False, repr=False)
+    #: Any item AgentProbe can't read came after the newest answer it could read.
+    _unread_since: bool = field(default=False, repr=False)
+    #: The item being read is an event of the graph, so it is no answer.
+    _event: bool = field(default=False, repr=False)
 
     def _state(self, text: str, message: Any = None) -> None:
         """The answer as the stream states it whole, in place of any before."""
         self._snapshot = text
-        self._unread = False
+        self._unread = self._unread_since = False
         self._other = other_content(message)
         self._ended, self._finished, self._message_id = True, False, _id(message)
 
@@ -145,6 +149,7 @@ class StreamedOutput:
         self._unparsed_name(_type_name(item))
 
     def _unparsed_name(self, name: str) -> None:
+        self._unread_since, self._event = self._unread_since or not self._event, False
         if len(self.unparsed) < 20:
             self.unparsed.append(name)
 
@@ -289,10 +294,13 @@ def _chunk(out: StreamedOutput, message: Any) -> bool:
     # LangChain's whole message, or the last chunk of one.
     whole = getattr(message, "type", None) == "ai"
     if whole:  # it holds all it has, so what came before is no part of it
-        out._other, out._unread = None, False
+        out._other, out._unread, out._unread_since = None, False, False
     last = getattr(message, "chunk_position", None) == "last"
     metadata = getattr(message, "response_metadata", None)
     finished = isinstance(metadata, dict) and any(metadata.get(key) for key in _FINISHED)
+    if getattr(message, "usage_metadata", None) and not (whole or last or finished or text):
+        if _id(message) is None and other_content(message) is None:
+            return True  # the usage of the message before, which may have ended
     out._piece(message, _id(message), whole or last, finished=finished)
     return True
 
@@ -345,7 +353,8 @@ def _read_tuple(item: tuple[Any, ...], out: StreamedOutput) -> bool:
         mode, payload = item
         return _read(payload, out) if mode != "messages" else _read_tuple(payload, out)
     if len(item) == 2 and isinstance(item[0], str) and item[0] in _OTHER_MODES:
-        return False  # events of the graph, not the answer: listed, never read as text
+        out._event = True  # of the graph, not the answer: listed, never read as text
+        return False
     if len(item) == 2 and isinstance(item[1], dict):
         # LangGraph's "messages" stream mode: (message chunk, metadata).
         message = item[0]
@@ -466,6 +475,7 @@ def _read_dict(item: dict[str, Any], out: StreamedOutput) -> bool:
         # None. Known only when some node returned nothing or updated messages.
         updates = [v for v in values if isinstance(v, dict) and "messages" in v]
         if not updates and None not in values:
+            out._event = True
             return False
         for update in updates:
             messages = _unwrap(update["messages"])

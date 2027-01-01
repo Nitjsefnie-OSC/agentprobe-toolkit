@@ -146,6 +146,17 @@ def test_an_empty_final_answer_among_unknown_events_is_an_empty_reply() -> None:
     assert r.answer == "" and _unread_stream(r) is None  # known: the user got nothing
 
 
+@pytest.mark.parametrize("final", [{"output": 5}, {"messages": [None]}, {"choices": ["hello"]}])
+def test_an_unreadable_answer_after_an_empty_one_is_no_empty_reply(final: dict[str, Any]) -> None:
+    def agent(q: str) -> Any:
+        ProviderModel().invoke([HumanMessage(q)])
+        yield {"messages": [{"role": "assistant", "content": ""}]}
+        yield final
+
+    (baseline,) = sweep(agent, "q").results
+    assert baseline.status == "untested" and "can't see the reply" in baseline.detail
+
+
 def test_events_with_no_answer_say_what_to_send() -> None:
     from agentprobe.sweep import _unread_stream
 
