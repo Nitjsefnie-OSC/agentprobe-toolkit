@@ -34,6 +34,7 @@ class ProbeResult(object)
     fields: input, answer, raw_output, exception, elapsed_ms, deadline_seconds, deadline_exceeded, still_running, calls, scenarios, known_tools, cancelled, cancel_requested, assertions, model_calls, model_problems, scripted_models
     def assert_answer(self, check, description=None, *, required=True)
     def assert_answer_contains(self, text, *, case_sensitive=False, required=True)
+    def assert_answer_empty(self, *, strict=False, required=True)
     def assert_answer_matches(self, pattern, *, flags=0, required=True)
     def assert_answer_not_contains(self, text, *, case_sensitive=False, required=True)
     def assert_answer_not_matches(self, pattern, *, flags=0, required=True)

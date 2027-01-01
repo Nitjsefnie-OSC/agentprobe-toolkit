@@ -70,7 +70,7 @@ from typing import Any
 from agentprobe._otel import get_tracer, record_error
 from agentprobe._redaction import RedactionPattern, Redactor, shorten
 from agentprobe._stream import StreamedOutput, aconsume, consume
-from agentprobe._text import exc_text as _exc_text, message_text
+from agentprobe._text import UNREAD_TEXT, exc_text as _exc_text, message_text, other_content
 from agentprobe._threads import start_daemon
 from agentprobe.errors import AgentProbeError, ProbeError
 from agentprobe.faults import (
@@ -1091,9 +1091,13 @@ class ProbeResult:
     #: The answer as reports show it, taken when the run ended: the agent's output can
     #: be changed or reused afterwards, and a report must describe this run.
     _answer_shown: str | None = field(default=None, init=False, repr=False, compare=False)
+    #: Why a blank answer isn't an empty one (see _why_not_empty), taken then too.
+    _not_empty: tuple[str, str] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self._answer_shown = self._present_answer()
+        if self.answer is not None and not self.answer.strip():
+            self._not_empty = _why_not_empty(self.raw_output)
 
     def __repr__(self) -> str:
         # Metadata only: pytest prints this for every failing assert_* call, so the
@@ -1151,8 +1155,9 @@ class ProbeResult:
         if status != "pass" and required:
             raise AssertionError(f"{name}: {message}\n\n{self.summary()}")
 
-    def _no_answer_reason(self) -> tuple[str, str] | None:
-        """Why an answer assertion cannot pass: (status, message), or None."""
+    def _no_answer_reason(self, *, blank_ok: bool = False) -> tuple[str, str] | None:
+        """Why an answer assertion cannot pass: (status, message), or None. A blank answer
+        is a reason too, unless *blank_ok*."""
         if self.still_running:
             return (
                 "unassessed",
@@ -1174,8 +1179,9 @@ class ProbeResult:
                 f"no answer: the agent raised {self._exception_preview()}",
             )
         if self.answer is None:
-            return ("fail", "no answer: the agent returned None")
-        if not self.answer.strip():
+            also = ", not an empty string" if blank_ok else ""
+            return ("fail", f"no answer: the agent returned None{also}")
+        if not blank_ok and not self.answer.strip():
             return (
                 "fail",
                 f"no answer: the agent returned a blank answer ({self._answer_preview()})",
@@ -1378,6 +1384,33 @@ class ProbeResult:
             self._record(name, "pass", "check returned a truthy value", required)
         else:
             self._record(name, "fail", f"answer was {self._answer_preview()}", required)
+        return self
+
+    def assert_answer_empty(self, *, strict: bool = False, required: bool = True) -> ProbeResult:
+        """The agent finished and returned an empty answer.
+
+        For an agent that is meant to say nothing in some case, so that its caller
+        decides what to show. An answer of only whitespace counts as empty unless
+        *strict*. ``None``, a crash and a run without a final answer do **not** pass,
+        and neither does a last message with no text but something else in it, such
+        as an image or a tool call. Every other answer assertion still fails on an
+        empty answer.
+        """
+        name = "answer is exactly ''" if strict else "answer is empty"
+        if (reason := self._no_answer_reason(blank_ok=True)) is not None:
+            self._record(name, *reason, required)
+            return self
+        assert self.answer is not None
+        if self.answer.strip():
+            self._record(name, "fail", f"answer was {self._answer_preview()}", required)
+        elif self._not_empty is not None:
+            self._record(name, *self._not_empty, required)
+        elif strict and self.answer:
+            self._record(
+                name, "fail", f"answer was only whitespace: {self._answer_preview()}", required
+            )
+        else:
+            self._record(name, "pass", f"answer was {self._answer_preview()}", required)
         return self
 
     @property
@@ -3412,19 +3445,47 @@ def _answer_parts(output: Any) -> tuple[str | None, Any, str | None]:
         messages = output.get("messages")
         if isinstance(messages, (str, list, tuple)) and not messages:
             return "", None, None  # an explicitly empty message list: no answer text
-        if messages:
-            # A list of messages (the last one is the answer), or one message on its
-            # own, such as a LangGraph node update. Only that message is read, never
-            # the rest of the state around it.
-            if isinstance(messages, (list, tuple)):
-                messages = messages[-1]
-            return _message_parts(messages)
-        if "role" in output and "content" in output:
-            return _message_parts(output)
-        return str(output), output, None
-    if hasattr(output, "content"):
-        return _message_parts(output)
-    return str(output), output, None
+    message = _last_message(output)
+    return (str(output), output, None) if message is _NO_MESSAGE else _message_parts(message)
+
+
+_NO_MESSAGE: Any = object()
+
+
+def _last_message(output: Any) -> Any:
+    """The message the answer is read from, or ``_NO_MESSAGE``."""
+    if not isinstance(output, dict):
+        return output if hasattr(output, "content") else _NO_MESSAGE
+    if "output" in output:
+        return _last_message(output["output"])
+    messages = output.get("messages")
+    if messages:
+        # A list of messages (the last one is the answer), or one message on its
+        # own, such as a LangGraph node update. Only that message is read, never
+        # the rest of the state around it.
+        return messages[-1] if isinstance(messages, (list, tuple)) else messages
+    return output if "role" in output and "content" in output else _NO_MESSAGE
+
+
+def _why_not_empty(output: Any) -> tuple[str, str] | None:
+    """Why an answer without text still isn't an empty one: (status, message), or None. A
+    stream may have items AgentProbe can't read, and the last message may hold a tool call
+    or content such as an image."""
+    if isinstance(output, StreamedOutput):
+        if output.unparsed and not output._answered:
+            # Not their names: a dict's has its keys, which redact_keys may hide.
+            return (
+                "unassessed",
+                "the agent streamed items AgentProbe can't read (raw_output.unparsed lists "
+                "their types) and no text",
+            )
+        other = output._other
+    else:
+        other = other_content(_last_message(output))
+    if other is None:
+        return None
+    status = "unassessed" if other == UNREAD_TEXT else "fail"
+    return status, f"the last message has no text, but {other}"
 
 
 def _message_parts(message: Any) -> tuple[str, Any, str | None]:

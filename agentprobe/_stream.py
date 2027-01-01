@@ -13,7 +13,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from agentprobe._text import message_text
+from agentprobe._text import message_text, other_content
 
 #: How many items a stream may yield before AgentProbe stops reading it.
 MAX_ITEMS = 100_000
@@ -26,7 +26,13 @@ _OTHER_MODES = ("custom", "debug", "tasks", "checkpoints", "events")
 #: A server-sent-events line (``data: …``, ``event: …``, a ``:`` comment).
 _SSE_FIELDS = ("data:", "event:", "id:", "retry:", ":")
 
+#: Where a provider says, in a LangChain chunk's ``response_metadata``, that a message ended.
+_FINISHED = ("finish_reason", "stop_reason", "stopReason", "done_reason")
+
 _BINARY = (bytes, bytearray, memoryview)
+
+#: A choice whose delta is one of these is in no shape AgentProbe knows.
+_NO_DELTA = (str, *_BINARY, int, float, list, tuple)
 
 
 @dataclass
@@ -62,6 +68,37 @@ class StreamedOutput:
     _choice_index: int | None = field(default=None, repr=False)
     _multiple_choices: bool = field(default=False, repr=False)
 
+    #: What the last message holds besides its text (see ``other_content``).
+    _other: str | None = field(default=None, repr=False)
+    #: That message is complete, so the next piece starts another, unless it has its ID.
+    _ended: bool = field(default=False, repr=False)
+    #: The provider said that it ended. Its usage may follow without an ID, so only
+    #: another ID starts another message.
+    _finished: bool = field(default=False, repr=False)
+    _message_id: Any = field(default=None, repr=False)
+    #: The newest message or ``output`` was one AgentProbe can't read.
+    _unread: bool = field(default=False, repr=False)
+
+    def _state(self, text: str, message: Any = None) -> None:
+        """The answer as the stream states it whole, in place of any before."""
+        self._snapshot = text
+        self._unread = False
+        self._other = other_content(message)
+        self._ended, self._finished, self._message_id = True, False, _id(message)
+
+    def _piece(self, message: Any, message_id: Any, ended: bool, *, finished: bool = False) -> None:
+        """One streamed piece of a message: what it holds besides text adds up."""
+        known = message_id is not None and self._message_id is not None
+        another = message_id != self._message_id
+        if (self._ended and (another or not known)) or (self._finished and another and known):
+            self._other, self._ended, self._finished = None, False, False
+            self._message_id = None
+        self._other = self._other or other_content(message)
+        self._ended = self._ended or ended
+        self._finished = self._finished or finished
+        if message_id is not None:  # the usage after the end can come without one
+            self._message_id = message_id
+
     def _choice(self, index: Any, position: int, content: Any) -> None:
         # A second alternative in one event is ambiguous even with missing or
         # reused indices. Across events, the same index continues one answer.
@@ -71,9 +108,9 @@ class StreamedOutput:
             self._choice_index = index
         if position or index != self._choice_index:
             self._multiple_choices = True
-        if isinstance(content, str):
+        if isinstance(content, (str, list)):
             self._from_content = True
-            self._chunks.append(content)
+            self._chunks.append(message_text(content))
 
     def _add(self, item: Any) -> None:
         self.items.append(item)
@@ -121,7 +158,7 @@ class StreamedOutput:
     def _answered(self) -> bool:
         """The stream stated its final answer (a state snapshot, an ``output``, a final
         message), even an empty one: what the user got is known."""
-        return self._snapshot is not None
+        return self._snapshot is not None and not self._unread
 
     def _finish(self) -> StreamedOutput:
         self._end_bytes()
@@ -189,6 +226,13 @@ def _type_name(item: Any) -> str:
     return type(item).__name__
 
 
+def _id(message: Any) -> Any:
+    found = message.get("id") if isinstance(message, dict) else getattr(message, "id", None)
+    # LangChain gives each chunk without an ID one of its own, new for each chunk.
+    own = isinstance(found, str) and found.startswith("lc_") and not found.startswith("lc_run-")
+    return None if own else found
+
+
 def _is_assistant(message: Any) -> bool:
     kind = getattr(message, "type", None)
     if isinstance(kind, str):
@@ -217,26 +261,39 @@ def _unwrap(value: Any) -> Any:
     return value
 
 
-def _last_answer(messages: Any, out: StreamedOutput) -> str | None:
-    """The answer in a state snapshot's ``messages``: the last message, as ``p.run`` reads
-    a non-streamed result."""
-    messages = _unwrap(messages)
-    if isinstance(messages, (list, tuple)):
-        if not messages:
-            return ""
-        messages = messages[-1]
-    if isinstance(messages, str):
-        return messages
-    if isinstance(messages, dict) and "content" in messages or hasattr(messages, "content"):
-        return _message_text(messages, out)
-    return None
+def _last_answer(messages: Any, out: StreamedOutput) -> bool:
+    """Take the answer in a state snapshot's ``messages``: the last message, as ``p.run``
+    reads a non-streamed result. False when it can't be read."""
+    message = _unwrap(messages)
+    if isinstance(message, (list, tuple)):
+        message = message[-1] if message else ""
+    text = message if isinstance(message, str) else None
+    if isinstance(message, dict) and "content" in message or hasattr(message, "content"):
+        text = _message_text(message, out)
+    if text is None:
+        out._unread = True
+        return False
+    out._state(text, message)
+    return True
 
 
 def _chunk(out: StreamedOutput, message: Any) -> bool:
+    if not _is_assistant(message):
+        out._ended = True  # another's message, such as a tool's: the assistant's was complete
+        return True
     text = _message_text(message, out)
     if text is None:
+        out._unread = True
         return False
     out._chunks.append(text)
+    # LangChain's whole message, or the last chunk of one.
+    whole = getattr(message, "type", None) == "ai"
+    if whole:  # it holds all it has, so what came before is no part of it
+        out._other, out._unread = None, False
+    last = getattr(message, "chunk_position", None) == "last"
+    metadata = getattr(message, "response_metadata", None)
+    finished = isinstance(metadata, dict) and any(metadata.get(key) for key in _FINISHED)
+    out._piece(message, _id(message), whole or last, finished=finished)
     return True
 
 
@@ -264,13 +321,17 @@ def _read(item: Any, out: StreamedOutput) -> bool:
         # An OpenAI chat-completion chunk: the delta's text.
         for pos, choice in enumerate(getattr(item, "choices", None) or []):
             delta = getattr(choice, "delta", None) or getattr(choice, "message", None)
+            if isinstance(delta, _NO_DELTA):
+                out._unread = True
+                return False
             content = getattr(delta, "content", None)
             index = getattr(choice, "index", None)
             out._choice(index, pos, content)
+            out._piece(delta, _id(item), bool(getattr(choice, "finish_reason", None)))
         return True
     if hasattr(item, "content") and isinstance(getattr(item, "type", None), str):
         # A LangChain message or chunk; only the assistant's text is the answer.
-        return _chunk(out, item) if _is_assistant(item) else True
+        return _chunk(out, item)
     if isinstance(item, dict):
         return _read_dict(item, out)
     return False
@@ -289,7 +350,7 @@ def _read_tuple(item: tuple[Any, ...], out: StreamedOutput) -> bool:
         # LangGraph's "messages" stream mode: (message chunk, metadata).
         message = item[0]
         if hasattr(message, "content"):
-            return _chunk(out, message) if _is_assistant(message) else True
+            return _chunk(out, message)
     return False
 
 
@@ -361,44 +422,44 @@ def _read_event(event: str, out: StreamedOutput) -> None:
         out._unparsed_name(f"a server-sent event of {shape}")
 
 
-def _read_choices(choices: Any, out: StreamedOutput) -> bool:
+def _read_choices(item: dict[str, Any], out: StreamedOutput) -> bool:
+    choices = item["choices"]
     if not isinstance(choices, list):
+        out._unread = True
         return False
     for pos, choice in enumerate(choices):
-        if not isinstance(choice, dict):
+        delta = isinstance(choice, dict) and (choice.get("delta") or choice.get("message") or {})
+        if delta is False or isinstance(delta, _NO_DELTA):
+            out._unread = True
             return False
-        delta = choice.get("delta") or choice.get("message") or {}
         content = delta.get("content") if isinstance(delta, dict) else None
         index = choice.get("index")
         out._choice(index, pos, content)
+        out._piece(delta, _id(item), bool(choice.get("finish_reason")))
     return True
 
 
 def _read_dict(item: dict[str, Any], out: StreamedOutput) -> bool:
     if "choices" in item:
-        return _read_choices(item["choices"], out)  # an OpenAI chunk as JSON
+        return _read_choices(item, out)  # an OpenAI chunk as JSON
     if "output" in item:
         value = item["output"]
         if isinstance(value, str):
-            out._snapshot = value
+            out._state(value)
             return True
         if hasattr(value, "content") or (
             isinstance(value, dict) and value.get("role") == "assistant" and "content" in value
         ):
             text = _message_text(value, out)
-            if text is None:
-                return False
-            out._snapshot = text
-            return True
+            if text is not None:
+                out._state(text, value)
+                return True
+        out._unread = True
         return False
     if "messages" in item:
-        answer = _last_answer(item["messages"], out)
-        if answer is None:
-            return False
-        out._snapshot = answer
-        return True
+        return _last_answer(item["messages"], out)
     if "role" in item and "content" in item:
-        return _chunk(out, item) if item.get("role") == "assistant" else True
+        return _chunk(out, item)
     values = list(item.values())
     if values and all(v is None or isinstance(v, dict) for v in values):
         # LangGraph's "updates" mode: {node: update}; a node that returned nothing gives
@@ -413,13 +474,15 @@ def _read_dict(item: dict[str, Any], out: StreamedOutput) -> bool:
                 if _is_assistant(m):
                     text = _message_text(m, out)
                     if text is None:
+                        out._unread = True
                         out._unparsed(m)
                     else:
-                        out._snapshot = text
+                        out._state(text, m)
                 elif not (
                     (isinstance(getattr(m, "type", None), str) and hasattr(m, "content"))
                     or (isinstance(m, dict) and isinstance(m.get("role"), str))
                 ):
+                    out._unread = True
                     out._unparsed(m)  # a message of no kind it knows: listed, not dropped
         return True
     return False

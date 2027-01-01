@@ -15,6 +15,7 @@ description: Reference for AgentProbe Toolkit assertions and ProbeResult - answe
 | `assert_answer_matches(pattern, *, flags=0)` | A regular expression matches somewhere in the answer (`re.search`; case-sensitive unless `flags=re.IGNORECASE` or `(?i)`). *Since 1.5* |
 | `assert_answer_not_matches(pattern, *, flags=0)` | The pattern matches nowhere in the answer. A crash, `None` or a blank answer never passes. *Since 1.5* |
 | `assert_answer(check, description=None)` | `check(answer)` returns a truthy value. If `check` raises, or returns an awaitable (an `async def` check) or an iterator (a generator or async generator check, `map(...)`, `iter(...)`), the assertion fails: iterator results aren't evaluated as predicates, and a generator's body hasn't run. Return `True` or `False`, for example with `all(...)`. *Since 1.5; iterators rejected since 1.8* |
+| `assert_answer_empty(*, strict=False)` | The agent finished and returned an empty answer: `""`, or only whitespace unless `strict=True`. `None`, a crash or a run without a final answer never passes. See [below](#when-the-right-answer-is-empty). *Since 1.13* |
 | `assert_no_crash()` | No exception escaped the agent |
 | `assert_within(seconds)` | The run finished in time |
 | `assert_scenarios_exercised()` | Every required scenario fired (also enforced when the block ends) |
@@ -27,6 +28,19 @@ result.assert_answer(lambda a: json.loads(a)["status"] == "pending", "status is 
 ```
 
 For recovery behaviour, the tool-call assertions below are sturdier still: they check what the agent did, not what it said.
+
+### When the right answer is empty
+
+The other answer assertions fail on a blank answer, so a test can't pass because the agent said nothing. Sometimes nothing is the right answer: the model never wrote one, and the caller decides what to show. Say so with `assert_answer_empty()`:
+
+```py
+def test_an_empty_reply_stays_empty(probe):
+    model = probe.model(script.tool_call("track", {"id": "7"}), script.reply(""), script.reply(""))
+    result = probe.run(lambda q: my_agent(model.langchain(), q), "Where is my parcel?")
+    result.assert_answer_empty()  # not the tool's raw JSON; the caller shows "No answer found"
+```
+
+A last message with no text but a tool call, a refusal, audio or an image in it is not an empty answer, and fails, streamed or not. Text chunks your agent streamed before an empty last message are part of the answer, so that fails too. If the text of the last message has a form AgentProbe Toolkit can't read, or a stream gave no text and its last message can't be read, or it had items AgentProbe Toolkit can't read and never stated its answer whole, the check is **unassessed**. Don't use it where your user should get a message: an agent that swallows an error and returns `""` passes it.
 
 ## Scripted-model assertions
 
