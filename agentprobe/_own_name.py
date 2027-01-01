@@ -27,8 +27,8 @@ _IDS = (4, 3)
 
 _EMPTY = object()
 
-#: A tool's name, a function that its call runs, the object the tool is bound to, and whether
-#: the function is the one inside a decorator's.
+#: A tool's name, a function that its call runs, the object it's a method of, and whether that
+#: object comes from a decorator's function around it.
 _Tool = tuple[str, types.FunctionType, Any, bool]
 
 
@@ -85,24 +85,28 @@ def _release() -> None:
 
 
 def _functions(tool: Any) -> list[tuple[types.FunctionType, Any, bool]]:
-    """The Python functions behind *tool*, each with the object the tool is bound to or
-    ``_EMPTY``: its own, and the ones a decorator put in ``__wrapped__`` (True). None for a
-    class or for a callable written in C that wraps nothing."""
+    """The Python functions behind *tool*: its own, and the ones a decorator put in
+    ``__wrapped__``. Each has the object it's a method of or ``_EMPTY``, and True if that
+    object is the one a decorated method is bound to. None for a class or for a callable
+    written in C that wraps nothing."""
     found = []
-    receiver: Any = _EMPTY
-    for depth in range(20):
+    method_of: Any = _EMPTY
+    for _ in range(20):
         if isinstance(tool, type):
             break
         target: Any = tool
         bound: Any = _EMPTY
         if not isinstance(tool, (types.FunctionType, types.MethodType)):
             target = getattr(type(tool), "__call__", None)  # noqa: B004
-            bound = tool
+            if not isinstance(inspect.getattr_static(type(tool), "__call__", None), staticmethod):
+                bound = tool
         if isinstance(target, types.MethodType):
             target, bound = target.__func__, target.__self__
-        receiver = receiver if bound is _EMPTY else bound
         if isinstance(target, types.FunctionType):
-            found.append((target, receiver, depth > 0))
+            own = bound is not _EMPTY
+            found.append((target, bound if own else method_of, not own))
+        if isinstance(tool, types.MethodType):
+            method_of = bound
         tool = getattr(tool, "__wrapped__", None)
     return found
 
@@ -152,8 +156,8 @@ def _first_argument(code: types.CodeType, values: Any) -> Any:
 
 def _is_for(bound: Any, first: Any, inner: bool) -> bool:
     """Whether a call with *first* as its first argument is one of the tool bound to *bound*.
-    The function inside a decorator may take no ``self``, so there only another object of the
-    same class says it isn't."""
+    The function inside a method's decorator may take no ``self``, so there only another object
+    of the same class says it isn't."""
     return first is bound or (inner and type(bound) not in type(first).__mro__)
 
 

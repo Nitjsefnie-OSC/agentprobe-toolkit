@@ -61,6 +61,7 @@ from agentprobe._sweep.judge import (
     _empty_answer,
     _exc,
     _forced_hint,
+    _kept_detail,
     _no_tools_note,
     _result,
     _says,
@@ -642,19 +643,24 @@ def sweep(
         def late(result: Any) -> bool:
             return result is not None and (result.still_running or result.deadline_exceeded)
 
+        def note_refusals(past: Mapping[str, str]) -> None:
+            for how, note in _KEPT_NOTES.items():
+                if tools := sorted(tool for tool in past if past[tool] == how):
+                    note = note.format(tools=_and(tools))
+                    if note not in report.notes:
+                        report.notes.append(note)
+
         try:
             run = runner.run(pol, rules)
         except _LoopTimeout as exc:
             followup_hung = exc.followup
             running = True
             stopped = None
+            past = exc.kept
+            note_refusals(past)
         else:
             past = run.kept | run.followup_kept
-            for how, note in _KEPT_NOTES.items():
-                if tools := sorted(tool for tool in past if past[tool] == how):
-                    note = note.format(tools=_and(tools))
-                    if note not in report.notes:
-                        report.notes.append(note)
+            note_refusals(past)
             followup_hung = late(run.followup)
             if not late(run.first) and not followup_hung:
                 run.shape, run.plain = shape, plain
@@ -669,14 +675,16 @@ def sweep(
         else:
             what = f"didn't finish within {timeout:g} s and was cancelled"
             after = "the sweep stopped there"
+        detail = f"{which} {what} (scenario: {_scenario_label(pol)}); {after}"
         report.results.append(
             ScenarioResult(
                 "the run didn't finish",
-                "fail",
-                f"{which} {what} (scenario: {_scenario_label(pol)}); {after}",
+                # A retry of a call the sweep refused may be all that took so long.
+                "untested" if past else "fail",
+                f"{_kept_detail(past)}, and {detail}" if past else detail,
                 model_calls=pol.first_requests,
                 kind="hang",
-                causes=["hang"],
+                causes=[] if past else ["hang"],
             )
         )
         raise _Stop(stopped)

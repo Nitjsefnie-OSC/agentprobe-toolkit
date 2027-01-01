@@ -893,6 +893,8 @@ The sweep stubs tools at the places it can see before anything runs. It can't se
   calls it there. The same goes for a method called on its class or object, and for the function
   itself (not the dict's stub of it) that the app takes only while it answers a tool call. The
   sweep doesn't look into a paused generator or coroutine either.
+- **a generator or coroutine of a tool that the app started before the sweep**, on any Python: the
+  sweep refuses a start, not the rest of a run that was already under way.
 - **a tool whose own code the sweep can't name**, on any Python: a class, a `functools.partial`, a
   function written in C, a method called on another object of its class, and a function inside a
   decorator that doesn't use `functools.wraps`.
