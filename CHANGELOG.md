@@ -9,6 +9,9 @@
 - A sweep scenario, `stopped_request`: the request is cancelled while a tool runs, as a stop button, a closed tab or Ctrl-C does, and then a second question is asked in the same session. It fails when the model's tool call was saved without a result, which OpenAI and Anthropic refuse, or when the second question isn't answered. It runs by default for async agents that take a session, so an app that passed can newly fail; `followup=False` turns it off.
 - When a sweep run from a script finds failures, the printed report ends with a pytest test to paste into the project. It runs only the scenarios that failed, so a fixed finding stays fixed. Your question and option values are left out of it, and it's printed only when the test can import your agent by name.
 
+### Changed
+- `sweep()` now explains that it runs the agent in a worker thread (to stop waiting on a run that hangs) when an agent raises a main-thread-only error such as `signal.signal(...)` before its first model request (#356).
+
 ### Fixed
 - OpenAI chat completion streaming helpers now finish and close in sync and async sweeps (#357).
 - The sweep hang row now shows how many tool calls were made in the first turn before the timeout, instead of always showing 0 (#346). An agent that blocks its event loop can still show 0, and calls made in a follow up turn are not counted.
