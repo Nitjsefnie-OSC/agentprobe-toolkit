@@ -42,7 +42,8 @@ def _presentable(
 ) -> Any:
     """*value* as its repr can be shown, with its parts in dicts, lists, tuples and sets:
     binary ones are replaced by their summary, and strings that the repr would escape
-    are redacted first, up to *limit* characters. Other objects are returned as they are."""
+    are redacted first, up to *limit* characters. Containers more than 16 deep are left
+    out. Other objects are returned as they are."""
     if isinstance(value, _BINARY):
         return _Shown(_binary_summary(value))
     if isinstance(value, str):
@@ -50,8 +51,8 @@ def _presentable(
         if redactor is None or not ("\\" in value or ("'" in value and '"' in value)):
             return value
         return redactor.text(value) if limit is None else redactor.preview(value, limit)
-    if depth > 16:
-        return value
+    if depth > 16 and isinstance(value, (dict, list, tuple, set, frozenset)):
+        return _Shown("...")  # not the value: nothing below has been redacted
 
     def part(v: Any) -> Any:
         return _presentable(v, redactor, limit, depth + 1)

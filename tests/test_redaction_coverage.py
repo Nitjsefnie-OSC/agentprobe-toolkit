@@ -1,6 +1,7 @@
 """Credential formats and key names the first redaction release missed (review of
 main @85342bd), and guards for custom patterns and very large arguments."""
 
+import functools
 import json
 import re
 import time
@@ -238,8 +239,9 @@ class _Text(str):
         lambda s: {s: "note"},
         lambda s: [{"parts": (s,)}],
         lambda s: {s},
+        lambda s: functools.reduce(lambda inner, _: [inner], range(18), s),
     ],
-    ids=["text", "subclass", "dict", "key", "nested", "set"],
+    ids=["text", "subclass", "dict", "key", "nested", "set", "deep"],
 )
 def test_a_secret_in_text_that_a_repr_escapes_is_hidden_whole(shape, text):
     with probe(enforce=False) as p:
