@@ -37,7 +37,7 @@ from agentprobe._probe.values import (
     _exact_or_opaque,
     _find_opaque,
     _jsonable,
-    _mask_binary,
+    _presentable,
     _short,
 )
 from agentprobe._redaction import Redactor
@@ -240,7 +240,7 @@ class ProbeResult:
         if isinstance(source, _BINARY):
             return _binary_summary(source)
         try:
-            shown = str(_mask_binary(source))
+            shown = str(_presentable(source, self._redactor))
         except Exception:  # noqa: BLE001 - an odd value: keep the answer as it was made
             return self.answer
         return shown if shown != self.answer else self.answer
